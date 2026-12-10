@@ -2,9 +2,9 @@
 
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
-from app.providers.errors import ProviderUnavailable
+from app.providers.errors import ProviderUnavailable, ProviderValidationError
 from app.providers.http import JsonProvider
 from app.providers.schemas import Forecast, Location, SourceInfo
 
@@ -26,13 +26,39 @@ class _GeoResponse(BaseModel):
     results: list[_GeoResult] | None = None
 
 
+class _HourlyVariables(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    time: list[str]
+    temperature_2m: list[float | None]
+    apparent_temperature: list[float | None] | None = None
+    precipitation_probability: list[int | None] | None = None
+    precipitation: list[float | None] | None = None
+    weather_code: list[int | None] | None = None
+    wind_speed_10m: list[float | None] | None = None
+
+
+class _DailyVariables(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    time: list[str]
+    temperature_2m_max: list[float | None] | None = None
+    temperature_2m_min: list[float | None] | None = None
+    precipitation_sum: list[float | None] | None = None
+    wind_speed_10m_max: list[float | None] | None = None
+    weather_code: list[int | None] | None = None
+
+
 class _ForecastResponse(BaseModel):
-    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+    model_config = ConfigDict(extra="ignore")
 
     latitude: float
     longitude: float
-    timezone: str = "GMT"
-    hourly: dict[str, Any]
+    timezone: str
+    hourly: _HourlyVariables
+    daily: _DailyVariables | None = None
+    hourly_units: dict[str, str] = Field(default_factory=dict)
+    daily_units: dict[str, str] = Field(default_factory=dict)
 
 
 class OpenMeteoProvider(JsonProvider):
@@ -49,7 +75,13 @@ class OpenMeteoProvider(JsonProvider):
         **kwargs: Any,
     ) -> None:
         super().__init__("open_meteo", *args, **kwargs)
-        self.base_url = base_url.rstrip("/")
+        normalized_base = base_url.rstrip("/")
+        self.base_url = normalized_base
+        self.forecast_url = (
+            normalized_base
+            if normalized_base.endswith("/v1/forecast")
+            else f"{normalized_base}/v1/forecast"
+        )
         self.geocoding_base_url = geocoding_base_url.rstrip("/")
         self.api_key = api_key
         self.non_commercial_use = non_commercial_use
@@ -96,18 +128,28 @@ class OpenMeteoProvider(JsonProvider):
 
     async def forecast(self, latitude: float, longitude: float, *, days: int = 7) -> Forecast:
         """Fetch a forecast (not an observation) for a coordinate."""
+        if not -90 <= latitude <= 90 or not -180 <= longitude <= 180 or not 1 <= days <= 16:
+            raise ProviderValidationError("open_meteo", "Invalid coordinates or forecast days")
         self._ensure_usage_allowed()
         payload = await self.request_json(
             "GET",
-            f"{self.base_url}/v1/forecast",
+            self.forecast_url,
             params=self._with_key(
                 {
                     "latitude": latitude,
                     "longitude": longitude,
                     "hourly": (
-                        "temperature_2m,precipitation_probability,weather_code,wind_speed_10m"
+                        "temperature_2m,apparent_temperature,precipitation_probability,"
+                        "precipitation,weather_code,wind_speed_10m"
                     ),
-                    "forecast_days": min(max(days, 1), 16),
+                    "daily": (
+                        "temperature_2m_max,temperature_2m_min,precipitation_sum,"
+                        "wind_speed_10m_max,weather_code"
+                    ),
+                    "temperature_unit": "celsius",
+                    "wind_speed_unit": "kmh",
+                    "precipitation_unit": "mm",
+                    "forecast_days": days,
                     "timezone": "auto",
                 }
             ),
@@ -118,6 +160,7 @@ class OpenMeteoProvider(JsonProvider):
         )
         response = self.validate(payload, _ForecastResponse)
         hourly = response.hourly
+        daily = response.daily
         source = SourceInfo(
             provider="open_meteo",
             attribution="Weather data by Open-Meteo and contributing national weather services",
@@ -132,11 +175,21 @@ class OpenMeteoProvider(JsonProvider):
             latitude=response.latitude,
             longitude=response.longitude,
             timezone=response.timezone,
-            time=hourly.get("time", []),
-            temperature_2m=hourly.get("temperature_2m", []),
-            precipitation_probability=hourly.get("precipitation_probability"),
-            weather_code=hourly.get("weather_code"),
-            wind_speed_10m=hourly.get("wind_speed_10m"),
+            time=hourly.time,
+            temperature_2m=hourly.temperature_2m,
+            apparent_temperature=hourly.apparent_temperature,
+            precipitation_probability=hourly.precipitation_probability,
+            precipitation=hourly.precipitation,
+            weather_code=hourly.weather_code,
+            wind_speed_10m=hourly.wind_speed_10m,
+            daily_time=daily.time if daily else [],
+            temperature_2m_max=daily.temperature_2m_max if daily else None,
+            temperature_2m_min=daily.temperature_2m_min if daily else None,
+            precipitation_sum=daily.precipitation_sum if daily else None,
+            wind_speed_10m_max=daily.wind_speed_10m_max if daily else None,
+            daily_weather_code=daily.weather_code if daily else None,
+            hourly_units=response.hourly_units,
+            daily_units=response.daily_units,
             source=source,
         )
 

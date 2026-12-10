@@ -10,6 +10,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from groq import AsyncGroq
 from redis.asyncio import Redis
 
+from app.agent.registry import ToolRegistry
+from app.agent.travel_tools import register_travel_tools
 from app.api.v1.ai import router as ai_router
 from app.api.v1.router import router as v1_router
 from app.auth.router import router as auth_router
@@ -53,8 +55,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     max_retries=config.groq_max_retries,
                 )
             async with httpx.AsyncClient(
-                timeout=httpx.Timeout(config.provider_timeout_seconds),
-                limits=httpx.Limits(max_connections=50, max_keepalive_connections=20),
+                timeout=httpx.Timeout(
+                    config.provider_timeout_seconds,
+                    connect=config.provider_connect_timeout_seconds,
+                ),
+                limits=httpx.Limits(
+                    max_connections=config.provider_max_connections,
+                    max_keepalive_connections=config.provider_max_keepalive_connections,
+                ),
+                headers={"Accept": "application/json", "User-Agent": "TravelAIBackend/0.1"},
                 follow_redirects=False,
             ) as provider_http_client:
                 app.state.providers = build_provider_registry(
@@ -64,6 +73,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     limiter=provider_limiter,
                     groq_client=groq_client,
                 )
+                register_travel_tools(app.state.agent_tool_registry, app.state.providers, config)
                 app.state.auth_limiter = provider_limiter
                 yield
         finally:
@@ -91,6 +101,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.database = app_database
     app.state.settings = config
+    # Empty by default: real application tools are added explicitly by trusted code.
+    app.state.agent_tool_registry = ToolRegistry()
     register_exception_handlers(app)
 
     @app.get("/", tags=["system"])

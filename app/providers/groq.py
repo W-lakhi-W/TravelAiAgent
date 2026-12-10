@@ -50,7 +50,7 @@ class GroqProvider:
             raise ProviderUnavailable("groq", "Groq API credentials are not configured")
         request: dict[str, Any] = {
             "model": model,
-            "messages": [message.model_dump(exclude_none=True) for message in messages],
+            "messages": [self._message_payload(message) for message in messages],
             "temperature": temperature,
             "max_completion_tokens": max_tokens,
         }
@@ -131,3 +131,21 @@ class GroqProvider:
             source=SourceInfo(provider="groq", commercial_use="check_terms"),
             usage=normalized_usage,
         )
+
+    @staticmethod
+    def _message_payload(message: ChatMessage) -> dict[str, Any]:
+        payload: dict[str, Any] = {"role": message.role, "content": message.content}
+        if message.name is not None:
+            payload["name"] = message.name
+        if message.tool_call_id is not None:
+            payload["tool_call_id"] = message.tool_call_id
+        if message.tool_calls:
+            payload["tool_calls"] = [
+                {
+                    "id": call.id,
+                    "type": "function",
+                    "function": {"name": call.name, "arguments": call.arguments_json},
+                }
+                for call in message.tool_calls
+            ]
+        return payload

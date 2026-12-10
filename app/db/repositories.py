@@ -199,7 +199,7 @@ class MessageRepository(Repository[Message]):
             .where(
                 Conversation.id == conversation_id,
                 Conversation.user_id == user_id,
-                Message.role.in_(("user", "assistant")),
+                Message.role.in_(("user", "assistant", "tool")),
             )
             .order_by(Message.created_at.desc(), Message.id.desc())
             .limit(min(max(limit, 1), 40))

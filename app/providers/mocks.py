@@ -1,5 +1,6 @@
 """Offline-safe providers that return no fabricated travel facts."""
 
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from app.providers.errors import ProviderUnavailable
@@ -8,9 +9,11 @@ from app.providers.schemas import (
     ChatMessage,
     CountryInfo,
     FlightPriceDiscovery,
+    FlightSearchResult,
     FlightState,
     Forecast,
     HotelRateDiscovery,
+    HotelSearchResult,
     Location,
     PointOfInterest,
     PublicHoliday,
@@ -32,6 +35,9 @@ class MockProviders:
         self, latitude: float, longitude: float, *, days: int = 7
     ) -> Forecast | None:
         return None
+
+    async def public_holidays(self, country_code: str, year: int) -> list[PublicHoliday]:
+        return []
 
     async def nearby(
         self, latitude: float, longitude: float, *, radius_meters: int = 1000, limit: int = 50
@@ -63,9 +69,6 @@ class MockProviders:
     async def search(self, query: str, *, limit: int = 5) -> list[Location]:
         return []
 
-    async def public_holidays(self, country_code: str, year: int) -> list[PublicHoliday]:
-        return []
-
     async def complete(
         self,
         messages: list[ChatMessage],
@@ -93,6 +96,16 @@ class MockProviders:
     ) -> HotelRateDiscovery:
         raise ProviderUnavailable("mock", "Mock mode does not invent hotel rates or availability")
 
+    async def search_hotels(self, request: Any) -> HotelSearchResult:
+        """Return no offers in mock mode instead of fabricating hotel rates."""
+        return HotelSearchResult(
+            provider="mock",
+            source_mode="mock",
+            retrieved_at=datetime.now(UTC),
+            hotels=[],
+            warnings=["Mock mode is offline and does not generate hotel rates or availability."],
+        )
+
 
 class MockFlightPriceProvider:
     """Offline flight search port that refuses to invent prices."""
@@ -108,3 +121,13 @@ class MockFlightPriceProvider:
         adults: int = 1,
     ) -> FlightPriceDiscovery:
         raise ProviderUnavailable("mock", "Mock mode does not invent flight prices")
+
+    async def search_flights(self, request: Any) -> FlightSearchResult:
+        """Return an explicit empty mock response instead of fabricating fares."""
+        return FlightSearchResult(
+            provider="mock",
+            source_mode="mock",
+            retrieved_at=datetime.now(UTC),
+            offers=[],
+            warnings=["Mock mode is offline and does not generate flight offers."],
+        )

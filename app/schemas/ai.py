@@ -33,3 +33,16 @@ class AIResponse(BaseModel):
     model: str
     conversation_id: uuid.UUID | None = None
     usage: TokenUsageResponse | None = None
+    tool_calls: list["AgentToolCallSummary"] = Field(default_factory=list)
+    execution_metadata: "AgentExecutionMetadata | None" = None
+
+
+class AgentToolCallSummary(BaseModel):
+    name: str
+    success: bool
+    duration_ms: int = Field(ge=0)
+
+
+class AgentExecutionMetadata(BaseModel):
+    iterations: int = Field(ge=1)
+    tool_calls_executed: int = Field(ge=0)

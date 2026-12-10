@@ -14,6 +14,22 @@ class ProviderUnavailable(ProviderError):
     """Provider is not configured or could not be reached."""
 
 
+class ProviderConfigurationError(ProviderError):
+    """Provider selection or required configuration is invalid."""
+
+
+class ProviderAuthenticationError(ProviderError):
+    """Provider rejected configured credentials."""
+
+
+class ProviderValidationError(ProviderError):
+    """Application input is invalid for a provider operation."""
+
+
+class ProviderNotFoundError(ProviderError):
+    """Provider reports that a requested resource does not exist."""
+
+
 class ProviderRateLimited(ProviderError):
     """Provider rejected a request due to rate limits."""
 
@@ -24,3 +40,9 @@ class ProviderTimeout(ProviderError):
 
 class ProviderResponseError(ProviderError):
     """Provider response could not be decoded or validated."""
+
+
+# Explicitly named aliases for callers that prefer the ``...Error`` convention.
+ProviderRateLimitError = ProviderRateLimited
+ProviderTimeoutError = ProviderTimeout
+ProviderUnavailableError = ProviderUnavailable

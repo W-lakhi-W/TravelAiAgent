@@ -3,13 +3,16 @@
 from typing import Any, Literal, Protocol
 
 from app.providers.schemas import (
+    AttractionDetails,
     ChatCompletion,
     ChatMessage,
     CountryInfo,
     FlightPriceDiscovery,
+    FlightSearchResult,
     FlightState,
     Forecast,
     HotelRateDiscovery,
+    HotelSearchResult,
     Location,
     PointOfInterest,
     PublicHoliday,
@@ -91,6 +94,10 @@ class HolidayPort(Protocol):
     async def public_holidays(self, country_code: str, year: int) -> list[PublicHoliday]: ...
 
 
+class HolidaysProvider(HolidayPort, Protocol):
+    """Provider-independent public holiday lookup."""
+
+
 class LlmPort(Protocol):
     """LLM chat completion port."""
 
@@ -133,3 +140,42 @@ class HotelRatePort(Protocol):
         currency: str = "USD",
         adults: int = 1,
     ) -> HotelRateDiscovery: ...
+
+
+class FlightProvider(FlightPricePort, Protocol):
+    """Provider-independent flight discovery; results are not bookings."""
+
+    async def search_flights(self, request: Any) -> FlightSearchResult: ...
+
+
+class HotelProvider(HotelRatePort, Protocol):
+    """Provider-independent hotel rate discovery; no reservation is created."""
+
+    async def search_hotels(self, request: Any) -> HotelSearchResult: ...
+
+
+class WeatherProvider(WeatherPort, Protocol):
+    """Provider-independent forecast contract."""
+
+
+class GeocodingProvider(Protocol):
+    """Provider-independent forward and reverse geocoding contract."""
+
+    async def search(self, query: str, *, limit: int = 5) -> list[Location]: ...
+
+    async def reverse(self, latitude: float, longitude: float) -> Location | None: ...
+
+
+class AttractionsProvider(PoiPort, Protocol):
+    """Provider-independent attraction discovery contract."""
+
+    async def nearby(
+        self,
+        latitude: float,
+        longitude: float,
+        *,
+        radius_meters: int = 1000,
+        limit: int = 50,
+    ) -> list[PointOfInterest]: ...
+
+    async def details(self, provider_id: str) -> AttractionDetails | None: ...

@@ -9,10 +9,15 @@ from groq import AsyncGroq
 from app.core.config import Settings
 from app.providers.cache import AsyncCache, RequestLimiter
 from app.providers.contracts import (
+    AttractionsProvider,
     CountryPort,
     FlightPricePort,
+    FlightProvider,
     FlightTrackingPort,
+    GeocodingProvider,
     HolidayPort,
+    HolidaysProvider,
+    HotelProvider,
     HotelRatePort,
     LlmPort,
     MapFeaturesPort,
@@ -20,7 +25,10 @@ from app.providers.contracts import (
     PoiPort,
     ReverseGeocodingPort,
     RoutingPort,
+    WeatherProvider,
 )
+from app.providers.duffel import DuffelProvider
+from app.providers.errors import ProviderConfigurationError
 from app.providers.groq import GroqProvider
 from app.providers.liteapi import LiteApiSandboxProvider
 from app.providers.mocks import MockFlightPriceProvider, MockProviders
@@ -50,6 +58,12 @@ class ProviderRegistry:
     nager_date: HolidayPort
     serpapi: FlightPricePort
     liteapi: HotelRatePort
+    flights: FlightProvider
+    hotels: HotelProvider
+    weather: WeatherProvider
+    geocoding: GeocodingProvider
+    attractions: AttractionsProvider
+    holidays: HolidaysProvider
 
 
 def _secret(value: Any) -> str | None:
@@ -64,54 +78,177 @@ def build_provider_registry(
     limiter: RequestLimiter,
     groq_client: AsyncGroq | None = None,
 ) -> ProviderRegistry:
-    """Build app-scoped adapters; mock mode is the credential-free default."""
-    if settings.use_mock_providers:
-        mocks = MockProviders()
-        return ProviderRegistry(
-            groq=mocks,
-            open_meteo=mocks,
-            opentripmap=mocks,
-            nominatim=mocks,
-            openstreetmap=mocks,
-            osrm=mocks,
-            opensky=mocks,
-            rest_countries=mocks,
-            nager_date=mocks,
-            serpapi=MockFlightPriceProvider(),
-            liteapi=mocks,
-        )
-
+    """Build app-scoped providers, with explicit independent domain selections."""
+    mocks = MockProviders()
     common = {
         "retries": settings.provider_max_retries,
         "cache": cache,
         "limiter": limiter,
     }
-    return ProviderRegistry(
-        groq=GroqProvider(groq_client),
-        open_meteo=OpenMeteoProvider(
+    global_live = not settings.use_mock_providers
+
+    def require_secret(value: Any, variable_name: str, provider: str) -> str:
+        secret = _secret(value)
+        if not secret:
+            raise ProviderConfigurationError(
+                provider, f"{variable_name} is required for the selected provider"
+            )
+        return secret
+
+    if settings.flight_provider == "serpapi":
+        require_secret(settings.serpapi_api_key, "SERPAPI_API_KEY", "serpapi")
+    if settings.flight_provider == "duffel":
+        token = require_secret(settings.duffel_api_token, "DUFFEL_API_TOKEN", "duffel")
+        if not token.startswith("duffel_test_"):
+            raise ProviderConfigurationError("duffel", "DUFFEL_API_TOKEN must be a test-mode token")
+    if settings.hotel_provider == "liteapi":
+        require_secret(settings.liteapi_api_key, "LITEAPI_API_KEY", "liteapi")
+    if settings.weather_provider == "open_meteo":
+        has_licensed_endpoint = bool(settings.open_meteo_api_key) and (
+            "customer-api.open-meteo.com" in settings.open_meteo_base_url
+        )
+        if settings.provider_use_case != "non_commercial" and not has_licensed_endpoint:
+            raise ProviderConfigurationError(
+                "open_meteo",
+                "A non-commercial use declaration or licensed API endpoint is required",
+            )
+    if settings.attractions_provider == "opentripmap":
+        require_secret(settings.opentripmap_api_key, "OPENTRIPMAP_API_KEY", "opentripmap")
+        if settings.provider_use_case != "non_commercial":
+            raise ProviderConfigurationError(
+                "opentripmap", "The configured OpenTripMap plan must permit non-commercial use"
+            )
+    if settings.holidays_provider not in {"mock", "nager_date"}:
+        raise ProviderConfigurationError("nager_date", "Unsupported holiday provider selection")
+
+    need_open_meteo = global_live or settings.weather_provider == "open_meteo"
+    need_nominatim = global_live or settings.geocoding_provider == "nominatim"
+    need_opentripmap = global_live or settings.attractions_provider == "opentripmap"
+    need_serpapi = global_live or settings.flight_provider == "serpapi"
+    need_liteapi = global_live or settings.hotel_provider == "liteapi"
+
+    open_meteo = (
+        OpenMeteoProvider(
             client,
             base_url=settings.open_meteo_base_url,
             geocoding_base_url=settings.open_meteo_geocoding_base_url,
             api_key=_secret(settings.open_meteo_api_key),
             non_commercial_use=settings.provider_use_case == "non_commercial",
-            cache_ttl=settings.provider_cache_ttl_seconds,
+            cache_ttl=settings.weather_cache_ttl_seconds,
             **common,
-        ),
-        opentripmap=OpenTripMapProvider(
+        )
+        if need_open_meteo
+        else mocks
+    )
+    nominatim = (
+        NominatimProvider(
+            client,
+            base_url=settings.nominatim_base_url,
+            contact=settings.nominatim_contact,
+            user_agent=settings.nominatim_user_agent,
+            cache_ttl=settings.geocoding_cache_ttl_seconds,
+            **common,
+        )
+        if need_nominatim
+        else mocks
+    )
+    opentripmap = (
+        OpenTripMapProvider(
             client,
             base_url=settings.opentripmap_base_url,
             api_key=_secret(settings.opentripmap_api_key),
             non_commercial_use=settings.provider_use_case == "non_commercial",
-            cache_ttl=settings.provider_cache_ttl_seconds,
+            cache_ttl=settings.attractions_cache_ttl_seconds,
             **common,
-        ),
-        nominatim=NominatimProvider(
+        )
+        if need_opentripmap
+        else mocks
+    )
+    serpapi = (
+        SerpApiFlightsProvider(
             client,
-            base_url=settings.nominatim_base_url,
-            contact=settings.nominatim_contact,
-            cache_ttl=max(settings.provider_cache_ttl_seconds, 86400),
+            endpoint=settings.serpapi_base_url,
+            api_key=_secret(settings.serpapi_api_key),
             **common,
-        ),
+        )
+        if need_serpapi
+        else MockFlightPriceProvider()
+    )
+    duffel = (
+        DuffelProvider(
+            client,
+            base_url=settings.duffel_base_url,
+            token=require_secret(settings.duffel_api_token, "DUFFEL_API_TOKEN", "duffel"),
+            api_version=settings.duffel_api_version,
+            timeout_seconds=settings.duffel_timeout_seconds,
+            retries=0,
+            cache=None,
+            limiter=limiter,
+        )
+        if settings.flight_provider == "duffel"
+        else None
+    )
+    liteapi = (
+        LiteApiSandboxProvider(
+            client,
+            base_url=settings.liteapi_base_url,
+            api_key=_secret(settings.liteapi_api_key),
+            timeout_seconds=settings.liteapi_timeout_seconds,
+            max_results=settings.liteapi_max_results,
+            source_mode=settings.liteapi_source_mode,
+            **common,
+        )
+        if need_liteapi
+        else mocks
+    )
+    domain_flights = (
+        duffel
+        if settings.flight_provider == "duffel"
+        else serpapi
+        if settings.flight_provider == "serpapi"
+        else MockFlightPriceProvider()
+    )
+    domain_hotels = liteapi if settings.hotel_provider == "liteapi" else mocks
+    domain_weather = open_meteo if settings.weather_provider == "open_meteo" else mocks
+    domain_geocoding = nominatim if settings.geocoding_provider == "nominatim" else mocks
+    domain_attractions = opentripmap if settings.attractions_provider == "opentripmap" else mocks
+    holiday_provider = (
+        NagerDateProvider(
+            client,
+            base_url=settings.nager_date_base_url,
+            cache_ttl=settings.holidays_cache_ttl_seconds,
+            **common,
+        )
+        if settings.holidays_provider == "nager_date"
+        else mocks
+    )
+
+    if not global_live:
+        return ProviderRegistry(
+            groq=mocks,
+            open_meteo=open_meteo,
+            opentripmap=opentripmap,
+            nominatim=nominatim,
+            openstreetmap=mocks,
+            osrm=mocks,
+            opensky=mocks,
+            rest_countries=mocks,
+            nager_date=holiday_provider,
+            serpapi=serpapi,
+            liteapi=liteapi,
+            flights=domain_flights,
+            hotels=domain_hotels,
+            weather=domain_weather,
+            geocoding=domain_geocoding,
+            attractions=domain_attractions,
+            holidays=holiday_provider,
+        )
+
+    return ProviderRegistry(
+        groq=GroqProvider(groq_client),
+        open_meteo=open_meteo,
+        opentripmap=opentripmap,
+        nominatim=nominatim,
         openstreetmap=OpenStreetMapProvider(
             client,
             endpoint=settings.overpass_base_url,
@@ -138,17 +275,22 @@ def build_provider_registry(
             api_key=_secret(settings.restcountries_api_key),
             **common,
         ),
-        nager_date=NagerDateProvider(client, base_url=settings.nager_date_base_url, **common),
-        serpapi=SerpApiFlightsProvider(
-            client,
-            endpoint=settings.serpapi_base_url,
-            api_key=_secret(settings.serpapi_api_key),
-            **common,
+        nager_date=(
+            holiday_provider
+            if settings.holidays_provider == "nager_date"
+            else NagerDateProvider(
+                client,
+                base_url=settings.nager_date_base_url,
+                cache_ttl=settings.holidays_cache_ttl_seconds,
+                **common,
+            )
         ),
-        liteapi=LiteApiSandboxProvider(
-            client,
-            base_url=settings.liteapi_base_url,
-            api_key=_secret(settings.liteapi_api_key),
-            **common,
-        ),
+        serpapi=serpapi,
+        liteapi=liteapi,
+        flights=domain_flights,
+        hotels=domain_hotels,
+        weather=domain_weather,
+        geocoding=domain_geocoding,
+        attractions=domain_attractions,
+        holidays=holiday_provider,
     )

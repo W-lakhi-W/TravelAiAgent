@@ -6,7 +6,9 @@ from types import SimpleNamespace
 import httpx
 from fastapi.testclient import TestClient
 from groq import APIConnectionError, APITimeoutError, AuthenticationError, RateLimitError
+from pydantic import BaseModel, ConfigDict
 
+from app.agent.registry import ToolDefinition
 from app.providers.groq import GroqProvider
 
 
@@ -150,3 +152,74 @@ def test_provider_failures_are_mapped_and_secrets_are_not_exposed(client, caplog
     )
     invalid_payload = client.post("/api/v1/ai/chat", headers=headers, json={"message": "Help"})
     assert invalid_payload.status_code == 502
+
+
+def test_agent_chat_executes_registered_tool_and_persists_tool_protocol(client) -> None:
+    class CityArgs(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        city: str
+
+    class ScriptedGroq:
+        def __init__(self):
+            self.requests = []
+
+        async def create(self, **kwargs):
+            self.requests.append(kwargs)
+            if len(self.requests) == 1:
+                call = SimpleNamespace(
+                    id="call-1",
+                    function=SimpleNamespace(name="lookup_city", arguments='{"city":"Oslo"}'),
+                )
+                message = SimpleNamespace(content=None, tool_calls=[call])
+            else:
+                message = SimpleNamespace(content="Oslo lookup complete.", tool_calls=None)
+            return SimpleNamespace(
+                model="openai/gpt-oss-120b",
+                choices=[SimpleNamespace(message=message)],
+                usage=None,
+            )
+
+    _, access_token = _register_and_login(client)
+    seen = []
+
+    async def lookup(context, args):
+        seen.append((context.user_id, args.city))
+        return {"requested_city": args.city}
+
+    registry = client.app.state.agent_tool_registry
+    registry.register(ToolDefinition("lookup_city", "Lookup city information", CityArgs, lookup))
+    sdk = ScriptedGroq()
+    client.app.state.providers.groq = GroqProvider(
+        SimpleNamespace(chat=SimpleNamespace(completions=sdk))
+    )
+    headers = {"Authorization": f"Bearer {access_token}"}
+
+    assert client.post("/api/v1/ai/agent/chat", json={"message": "Check Oslo"}).status_code == 401
+    response = client.post("/api/v1/ai/agent/chat", headers=headers, json={"message": "Check Oslo"})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["response"] == "Oslo lookup complete."
+    assert body["tool_calls"] == [
+        {
+            "name": "lookup_city",
+            "success": True,
+            "duration_ms": body["tool_calls"][0]["duration_ms"],
+        }
+    ]
+    assert body["execution_metadata"] == {"iterations": 2, "tool_calls_executed": 1}
+    assert seen[0][1] == "Oslo"
+    first_request_messages = sdk.requests[0]["messages"]
+    assert first_request_messages[0]["role"] == "system"
+    assert sdk.requests[0]["tools"][0]["function"]["name"] == "lookup_city"
+    assert sdk.requests[1]["messages"][-1]["role"] == "tool"
+    assert sdk.requests[1]["messages"][-1]["tool_call_id"] == "call-1"
+
+    # Existing conversation history restores the assistant call and tool result protocol.
+    continued = client.post(
+        "/api/v1/ai/agent/chat",
+        headers=headers,
+        json={"message": "Continue", "conversation_id": body["conversation_id"]},
+    )
+    assert continued.status_code == 200
+    roles = [item["role"] for item in sdk.requests[2]["messages"]]
+    assert roles == ["system", "user", "assistant", "tool", "assistant", "user"]

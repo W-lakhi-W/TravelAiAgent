@@ -4,9 +4,9 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 
-from app.providers.errors import ProviderUnavailable
+from app.providers.errors import ProviderNotFoundError, ProviderUnavailable, ProviderValidationError
 from app.providers.http import JsonProvider
-from app.providers.schemas import PointOfInterest, SourceInfo
+from app.providers.schemas import AttractionDetails, PointOfInterest, SourceInfo
 
 
 class _PlacePoint(BaseModel):
@@ -24,6 +24,36 @@ class _PlaceResult(BaseModel):
     kinds: str = ""
     dist: float | None = None
     point: _PlacePoint
+
+
+class _DetailsText(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    text: str | None = None
+    html: str | None = None
+
+
+class _DetailsInfo(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    descr: str | None = None
+
+
+class _DetailsPreview(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    source: str | None = None
+
+
+class _PlaceDetails(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    xid: str
+    name: str | None = None
+    otm: str | None = None
+    preview: _DetailsPreview | None = None
+    wikipedia_extracts: _DetailsText | None = None
+    info: _DetailsInfo | None = None
 
 
 class OpenTripMapProvider(JsonProvider):
@@ -55,6 +85,13 @@ class OpenTripMapProvider(JsonProvider):
                 "opentripmap",
                 "OpenTripMap's free plan is non-commercial; configure a licensed provider",
             )
+        if (
+            not -90 <= latitude <= 90
+            or not -180 <= longitude <= 180
+            or not 1 <= radius_meters <= 100_000
+            or not 1 <= limit <= 500
+        ):
+            raise ProviderValidationError("opentripmap", "Invalid coordinates or search limits")
         payload = await self.request_json(
             "GET",
             f"{self.base_url}/en/places/radius",
@@ -90,3 +127,46 @@ class OpenTripMapProvider(JsonProvider):
             for place in records
             if place.name
         ]
+
+    async def details(self, provider_id: str) -> AttractionDetails | None:
+        """Fetch optional POI details by the provider's XID identifier."""
+        if not self.api_key:
+            raise ProviderUnavailable("opentripmap", "OpenTripMap API key is not configured")
+        if not self.non_commercial_use:
+            raise ProviderUnavailable(
+                "opentripmap",
+                "OpenTripMap's free plan is non-commercial; configure a licensed provider",
+            )
+        if not provider_id or len(provider_id) > 80 or not provider_id.isalnum():
+            raise ProviderValidationError("opentripmap", "Invalid place identifier")
+        try:
+            payload = await self.request_json(
+                "GET",
+                f"{self.base_url}/en/places/xid/{provider_id}",
+                params={"apikey": self.api_key},
+                cache_ttl=self.cache_ttl,
+                limiter_key="opentripmap-free",
+                minimum_interval=0.1,
+                quota_windows=((10, 1), (5000, 86400)),
+            )
+        except ProviderNotFoundError:
+            return None
+        record = self.validate(payload, _PlaceDetails)
+        extract = record.wikipedia_extracts
+        description = (extract.text if extract else None) or (
+            record.info.descr if record.info else None
+        )
+        source = SourceInfo(
+            provider="opentripmap",
+            attribution="OpenTripMap; underlying OpenStreetMap and Wikidata contributors",
+            license="ODbL and source-specific licenses; verify per record",
+            commercial_use="restricted",
+        )
+        return AttractionDetails(
+            provider_id=record.xid,
+            name=record.name,
+            description=description,
+            url=record.otm,
+            image_url=record.preview.source if record.preview else None,
+            source=source,
+        )

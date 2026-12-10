@@ -34,6 +34,20 @@ class Settings(BaseSettings):
     groq_model: str = Field(default="openai/gpt-oss-120b", min_length=1, max_length=120)
     groq_timeout_seconds: float = Field(default=30, gt=0, le=120)
     groq_max_retries: int = Field(default=2, ge=0, le=5)
+    agent_max_iterations: int = Field(default=5, ge=1, le=12)
+    agent_enable_tool_calling: bool = True
+    agent_tool_timeout_seconds: float = Field(default=15, gt=0, le=120)
+    agent_system_prompt: str = Field(
+        default=(
+            "You are a careful travel assistant. Give clear, practical travel guidance and ask "
+            "concise follow-up questions when essential details are missing. Use registered "
+            "tools to verify external facts when available. Never invent flight or hotel "
+            "availability, prices, bookings, or confirmations. Clearly label estimates and "
+            "state when current information could not be verified. Never claim to book or pay."
+        ),
+        min_length=20,
+        max_length=4000,
+    )
     open_meteo_api_key: SecretStr | None = None
     serpapi_api_key: SecretStr | None = None
     opentripmap_api_key: SecretStr | None = None
@@ -41,25 +55,46 @@ class Settings(BaseSettings):
     opensky_client_id: SecretStr | None = None
     opensky_client_secret: SecretStr | None = None
     liteapi_api_key: SecretStr | None = None
+    liteapi_base_url: str = "https://api.liteapi.travel/v3.0"
+    liteapi_timeout_seconds: float = Field(default=30, gt=0, le=120)
+    liteapi_max_results: int = Field(default=50, ge=1, le=5000)
+    liteapi_source_mode: Literal["sandbox", "live"] = "sandbox"
+    duffel_api_token: SecretStr | None = None
+    duffel_base_url: str = "https://api.duffel.com"
+    duffel_api_version: Literal["v2"] = "v2"
+    duffel_timeout_seconds: float = Field(default=30, gt=0, le=120)
+    flight_provider: Literal["mock", "serpapi", "duffel"] = "mock"
+    hotel_provider: Literal["mock", "liteapi"] = "mock"
+    weather_provider: Literal["mock", "open_meteo"] = "mock"
+    geocoding_provider: Literal["mock", "nominatim"] = "mock"
+    attractions_provider: Literal["mock", "opentripmap"] = "mock"
+    holidays_provider: Literal["mock", "nager_date"] = "mock"
+    nominatim_user_agent: str = Field(default="TravelAIAgent/1.0", min_length=3, max_length=200)
+    weather_cache_ttl_seconds: int = Field(default=900, ge=0, le=86400)
+    geocoding_cache_ttl_seconds: int = Field(default=86400, ge=0, le=604800)
+    attractions_cache_ttl_seconds: int = Field(default=86400, ge=0, le=604800)
+    holidays_cache_ttl_seconds: int = Field(default=86400, ge=0, le=31536000)
     nominatim_contact: str | None = None
     use_mock_providers: bool = True
     provider_use_case: Literal["development", "non_commercial", "commercial"] = "development"
     provider_timeout_seconds: float = Field(default=10, gt=0, le=120)
+    provider_connect_timeout_seconds: float = Field(default=5, gt=0, le=60)
+    provider_max_connections: int = Field(default=50, ge=1, le=500)
+    provider_max_keepalive_connections: int = Field(default=20, ge=0, le=200)
     provider_max_retries: int = Field(default=2, ge=0, le=5)
     provider_cache_ttl_seconds: int = Field(default=900, ge=0, le=86400)
     provider_use_redis_cache: bool = False
     nominatim_base_url: str = "https://nominatim.openstreetmap.org"
     overpass_base_url: str = "https://overpass-api.de/api/interpreter"
-    open_meteo_base_url: str = "https://api.open-meteo.com"
+    open_meteo_base_url: str = "https://api.open-meteo.com/v1/forecast"
     open_meteo_geocoding_base_url: str = "https://geocoding-api.open-meteo.com"
     opentripmap_base_url: str = "https://api.opentripmap.com/0.1"
     osrm_base_url: str = "https://router.project-osrm.org"
     opensky_base_url: str = "https://opensky-network.org/api"
     restcountries_base_url: str = "https://api.restcountries.com/countries/v5"
-    nager_date_base_url: str = "https://date.nager.at/api/v4"
+    nager_date_base_url: str = "https://date.nager.at"
     groq_base_url: str = "https://api.groq.com/openai/v1"
     serpapi_base_url: str = "https://serpapi.com/search.json"
-    liteapi_base_url: str = "https://api.liteapi.travel/v3.0"
     cors_origins: list[str] = Field(default_factory=list)
     docs_enabled: bool | None = None
     db_pool_size: int = Field(default=5, ge=1, le=100)
@@ -73,6 +108,36 @@ class Settings(BaseSettings):
         value = value.strip()
         if not value:
             raise ValueError("GROQ_MODEL must not be empty")
+        return value
+
+    @field_validator("duffel_api_token", mode="before")
+    @classmethod
+    def normalize_duffel_token(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("liteapi_api_key", mode="before")
+    @classmethod
+    def normalize_liteapi_key(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("liteapi_base_url")
+    @classmethod
+    def validate_liteapi_base_url(cls, value: str) -> str:
+        value = value.strip().rstrip("/")
+        if not value.startswith(("https://", "http://")):
+            raise ValueError("LITEAPI_BASE_URL must be an absolute HTTP(S) URL")
+        return value
+
+    @field_validator("duffel_base_url")
+    @classmethod
+    def validate_duffel_base_url(cls, value: str) -> str:
+        value = value.strip().rstrip("/")
+        if not value.startswith(("https://", "http://")):
+            raise ValueError("DUFFEL_BASE_URL must be an absolute HTTP(S) URL")
         return value
 
     @model_validator(mode="after")

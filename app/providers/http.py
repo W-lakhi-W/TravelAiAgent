@@ -14,7 +14,15 @@ import httpx
 from pydantic import TypeAdapter, ValidationError
 
 from app.providers.cache import AsyncCache, RequestLimiter
-from app.providers.errors import ProviderError, ProviderRateLimited, ProviderResponseError
+from app.providers.errors import (
+    ProviderAuthenticationError,
+    ProviderError,
+    ProviderNotFoundError,
+    ProviderRateLimited,
+    ProviderResponseError,
+    ProviderTimeout,
+    ProviderUnavailable,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +69,7 @@ class JsonProvider:
         minimum_interval: float = 0.0,
         quota_windows: tuple[tuple[int, int], ...] = (),
         retry_post: bool = False,
+        timeout: float | httpx.Timeout | None = None,
     ) -> Any:
         """Perform a bounded request, cache safe reads, and redact upstream details in logs."""
         normalized_method = method.upper()
@@ -82,6 +91,7 @@ class JsonProvider:
                     minimum_interval=minimum_interval,
                     quota_windows=quota_windows,
                     retry_post=retry_post,
+                    timeout=timeout,
                 ),
             )
         return await self._request(
@@ -95,6 +105,7 @@ class JsonProvider:
             minimum_interval=minimum_interval,
             quota_windows=quota_windows,
             retry_post=retry_post,
+            timeout=timeout,
         )
 
     async def _request(
@@ -110,6 +121,7 @@ class JsonProvider:
         minimum_interval: float,
         quota_windows: tuple[tuple[int, int], ...],
         retry_post: bool,
+        timeout: float | httpx.Timeout | None,
     ) -> Any:
         may_retry = method in {"GET", "HEAD", "OPTIONS"} or retry_post
         for attempt in range(self.retries + 1):
@@ -117,7 +129,13 @@ class JsonProvider:
                 await self.limiter.wait(limiter_key, minimum_interval, quota_windows)
             try:
                 response = await self.client.request(
-                    method, url, params=params, json=body, data=form, headers=headers
+                    method,
+                    url,
+                    params=params,
+                    json=body,
+                    data=form,
+                    headers=headers,
+                    timeout=timeout,
                 )
                 if response.status_code == 429:
                     if attempt < self.retries and may_retry:
@@ -130,13 +148,26 @@ class JsonProvider:
                     await asyncio.sleep(self._backoff(attempt))
                     continue
                 response.raise_for_status()
+                if response.status_code == 204:
+                    return None
                 try:
                     return response.json()
                 except (ValueError, json.JSONDecodeError):
                     raise ProviderResponseError(
                         self.name, "Provider returned invalid JSON"
                     ) from None
-            except (httpx.TimeoutException, httpx.TransportError) as exc:
+            except httpx.TimeoutException as exc:
+                logger.warning(
+                    "Provider request timed out",
+                    extra={"provider": self.name, "failure": type(exc).__name__},
+                )
+                if attempt < self.retries and may_retry:
+                    await asyncio.sleep(self._backoff(attempt))
+                    continue
+                raise ProviderTimeout(
+                    self.name, "Provider request timed out", retryable=True
+                ) from None
+            except httpx.TransportError as exc:
                 logger.warning(
                     "Provider request failed",
                     extra={"provider": self.name, "failure": type(exc).__name__},
@@ -150,10 +181,21 @@ class JsonProvider:
                     "Provider returned an HTTP error",
                     extra={"provider": self.name, "status_code": exc.response.status_code},
                 )
-                raise ProviderError(
+                if exc.response.status_code in {401, 403}:
+                    raise ProviderAuthenticationError(
+                        self.name, "Provider credentials were rejected"
+                    ) from None
+                if exc.response.status_code == 404:
+                    raise ProviderNotFoundError(
+                        self.name, "Provider resource was not found"
+                    ) from None
+                if exc.response.status_code >= 500:
+                    raise ProviderUnavailable(
+                        self.name, "Provider is temporarily unavailable", retryable=True
+                    ) from None
+                raise ProviderResponseError(
                     self.name,
-                    "Provider returned an HTTP error",
-                    retryable=exc.response.status_code >= 500,
+                    "Provider rejected the request",
                 ) from None
         raise ProviderError(self.name, "Provider request failed", retryable=True)
 

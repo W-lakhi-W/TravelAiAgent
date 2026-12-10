@@ -4,7 +4,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 
-from app.providers.errors import ProviderUnavailable
+from app.providers.errors import ProviderValidationError
 from app.providers.http import JsonProvider
 from app.providers.schemas import Location, SourceInfo
 
@@ -24,17 +24,25 @@ class NominatimProvider(JsonProvider):
     """Nominatim adapter with an identifying User-Agent and conservative pacing."""
 
     def __init__(
-        self, *args: Any, base_url: str, contact: str | None, cache_ttl: int = 86400, **kwargs: Any
+        self,
+        *args: Any,
+        base_url: str,
+        contact: str | None,
+        user_agent: str = "TravelAIAgent/1.0",
+        cache_ttl: int = 86400,
+        **kwargs: Any,
     ) -> None:
         super().__init__("nominatim", *args, **kwargs)
         self.base_url = base_url.rstrip("/")
         self.contact = contact
+        self.user_agent = user_agent.strip()
         self.cache_ttl = cache_ttl
 
     async def search(self, query: str, *, limit: int = 5) -> list[Location]:
         """Search a complete user query; autocomplete is intentionally unsupported."""
-        if not self.contact:
-            raise ProviderUnavailable("nominatim", "Nominatim contact details are not configured")
+        query = query.strip()
+        if not query or len(query) > 200 or not 1 <= limit <= 40:
+            raise ProviderValidationError("nominatim", "Invalid location query or result limit")
         payload = await self.request_json(
             "GET",
             f"{self.base_url}/search",
@@ -42,9 +50,9 @@ class NominatimProvider(JsonProvider):
                 "q": query,
                 "format": "jsonv2",
                 "addressdetails": 1,
-                "limit": min(max(limit, 1), 10),
+                "limit": limit,
             },
-            headers={"User-Agent": f"TravelAIBackend/0.1 ({self.contact})"},
+            headers={"User-Agent": self._user_agent()},
             cache_ttl=self.cache_ttl,
             limiter_key="nominatim-public",
             minimum_interval=1.0,
@@ -69,18 +77,20 @@ class NominatimProvider(JsonProvider):
 
     async def reverse(self, latitude: float, longitude: float) -> Location | None:
         """Reverse geocode a coordinate, honoring the shared one-request-per-second policy."""
-        if not self.contact:
-            raise ProviderUnavailable("nominatim", "Nominatim contact details are not configured")
+        if not -90 <= latitude <= 90 or not -180 <= longitude <= 180:
+            raise ProviderValidationError("nominatim", "Invalid coordinates")
         payload = await self.request_json(
             "GET",
             f"{self.base_url}/reverse",
             params={"lat": latitude, "lon": longitude, "format": "jsonv2", "addressdetails": 1},
-            headers={"User-Agent": f"TravelAIBackend/0.1 ({self.contact})"},
+            headers={"User-Agent": self._user_agent()},
             cache_ttl=self.cache_ttl,
             limiter_key="nominatim-public",
             minimum_interval=1.0,
         )
         if not payload:
+            return None
+        if isinstance(payload, dict) and payload.get("error"):
             return None
         record = self.validate(payload, _NominatimResult)
         return Location(
@@ -95,3 +105,7 @@ class NominatimProvider(JsonProvider):
                 commercial_use="check_terms",
             ),
         )
+
+    def _user_agent(self) -> str:
+        contact = f" ({self.contact})" if self.contact else ""
+        return f"{self.user_agent}{contact}"

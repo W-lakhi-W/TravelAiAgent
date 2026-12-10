@@ -15,11 +15,13 @@ dependencies = [
   "groq>=1.0,<2",
   "httpx>=0.28,<1",
   "pydantic-settings>=2.7,<3",
+  "pycountry>=24.6,<25",
   "pyjwt[crypto]>=2.10,<3",
   "pwdlib[argon2]>=0.2,<1",
   "python-multipart>=0.0.20,<1",
   "redis>=5,<7",
   "sqlalchemy[asyncio]>=2.0.36,<3",
+  "tzdata>=2024.1",
   "uvicorn[standard]>=0.34,<1",
 ]
 

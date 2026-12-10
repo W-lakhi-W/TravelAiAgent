@@ -6,10 +6,14 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.providers.errors import (
+    ProviderAuthenticationError,
+    ProviderConfigurationError,
     ProviderError,
+    ProviderNotFoundError,
     ProviderRateLimited,
     ProviderTimeout,
     ProviderUnavailable,
+    ProviderValidationError,
 )
 
 
@@ -37,6 +41,14 @@ def register_exception_handlers(app: FastAPI) -> None:
     async def provider_error_handler(_: Request, exc: ProviderError) -> JSONResponse:
         if isinstance(exc, ProviderRateLimited):
             code, status = "provider_rate_limited", 429
+        elif isinstance(exc, ProviderAuthenticationError):
+            code, status = "provider_authentication_error", 503
+        elif isinstance(exc, ProviderConfigurationError):
+            code, status = "provider_configuration_error", 503
+        elif isinstance(exc, ProviderValidationError):
+            code, status = "provider_validation_error", 422
+        elif isinstance(exc, ProviderNotFoundError):
+            code, status = "provider_resource_not_found", 404
         elif isinstance(exc, ProviderTimeout):
             code, status = "provider_timeout", 504
         elif isinstance(exc, ProviderUnavailable):
