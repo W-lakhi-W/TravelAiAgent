@@ -18,6 +18,7 @@ from app.providers.errors import (
     ProviderAuthenticationError,
     ProviderError,
     ProviderNotFoundError,
+    ProviderOfferExpired,
     ProviderRateLimited,
     ProviderResponseError,
     ProviderTimeout,
@@ -188,6 +189,10 @@ class JsonProvider:
                 if exc.response.status_code == 404:
                     raise ProviderNotFoundError(
                         self.name, "Provider resource was not found"
+                    ) from None
+                if exc.response.status_code == 408:
+                    raise ProviderOfferExpired(
+                        self.name, "Provider offer expired or is no longer current"
                     ) from None
                 if exc.response.status_code >= 500:
                     raise ProviderUnavailable(

@@ -98,6 +98,24 @@ class HolidaysProvider(HolidayPort, Protocol):
     """Provider-independent public holiday lookup."""
 
 
+class PaymentProvider(Protocol):
+    """Payment-gateway primitives; provider responses never fulfill a travel booking."""
+
+    async def create_order(
+        self, *, amount: int, currency: str, receipt: str, notes: dict[str, str]
+    ) -> dict[str, Any]: ...
+
+    async def fetch_payment(self, payment_id: str) -> dict[str, Any]: ...
+
+    async def fetch_order_payments(self, order_id: str) -> list[dict[str, Any]]: ...
+
+    async def create_refund(
+        self, *, payment_id: str, amount: int, receipt: str
+    ) -> dict[str, Any]: ...
+
+    async def fetch_refund(self, refund_id: str) -> dict[str, Any]: ...
+
+
 class LlmPort(Protocol):
     """LLM chat completion port."""
 

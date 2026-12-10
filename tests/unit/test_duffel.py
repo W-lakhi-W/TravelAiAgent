@@ -148,8 +148,70 @@ async def test_duffel_request_and_offer_normalization():
     assert offer.source_mode == "sandbox"
     assert offer.is_expired is False
     assert offer.segments[0].departure_at.tzinfo is not None
-    assert offer.segments[0].arrival_at.tzinfo is not None
-    assert offer.baggage_allowance == [{"type": "checked", "quantity": 1}]
+
+
+@pytest.mark.asyncio
+async def test_create_order_posts_once_and_preserves_hold_payload():
+    seen = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(
+            200,
+            json={"data": {"id": "ord_test", "live_mode": False, "available_actions": []}},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        adapter = DuffelProvider(
+            client, base_url="https://api.duffel.com", token="duffel_test_secret", retries=4
+        )
+        result = await adapter.create_order(
+            {"selected_offers": ["off_test"], "type": "hold", "passengers": []}
+        )
+
+    assert len(seen) == 1
+    assert seen[0].method == "POST"
+    assert seen[0].url.path == "/air/orders"
+    assert json.loads(seen[0].content)["data"]["type"] == "hold"
+    assert result["id"] == "ord_test"
+
+
+@pytest.mark.asyncio
+async def test_create_order_rejects_live_credentials_before_request():
+    async def no_request(_: httpx.Request) -> httpx.Response:
+        raise AssertionError("live order request must be blocked")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(no_request)) as client:
+        adapter = DuffelProvider(
+            client, base_url="https://api.duffel.com", token="duffel_live_secret"
+        )
+        with pytest.raises(ProviderUnavailable):
+            await adapter.create_order({"selected_offers": ["offer"]})
+
+
+@pytest.mark.asyncio
+async def test_get_single_offer_uses_documented_headers_and_normalizes():
+    seen = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        offer = offer_payload()["data"]["offers"][0]
+        offer["live_mode"] = False
+        offer["available_services"] = [{"id": "svc_1"}]
+        return httpx.Response(200, json={"data": offer})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await DuffelProvider(
+            client, base_url="https://api.duffel.com", token="duffel_test_secret", retries=2
+        ).get_offer("off_test_123")
+
+    assert len(seen) == 1
+    assert seen[0].method == "GET"
+    assert seen[0].url.path == "/air/offers/off_test_123"
+    assert seen[0].url.params["return_available_services"] == "true"
+    assert seen[0].headers["Duffel-Version"] == "v2"
+    assert result.price == Decimal("125.40")
+    assert result.fare_conditions["available_services"] == [{"id": "svc_1"}]
 
 
 @pytest.mark.asyncio

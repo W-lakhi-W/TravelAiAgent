@@ -3,6 +3,7 @@
 import asyncio
 from logging.config import fileConfig
 
+import sqlalchemy as sa
 from sqlalchemy import pool
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
@@ -19,11 +20,23 @@ config.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))
 target_metadata = Base.metadata
 
 
+def compare_type(context, inspected_column, metadata_column, inspected_type, metadata_type):
+    """Treat portable non-native enum columns as their VARCHAR storage type."""
+    if (
+        isinstance(metadata_type, sa.Enum)
+        and not metadata_type.native_enum
+        and isinstance(inspected_type, sa.String)
+    ):
+        return False
+    return None
+
+
 def run_migrations_offline() -> None:
     """Run migrations without creating a database connection."""
     context.configure(
         url=config.get_main_option("sqlalchemy.url"),
         target_metadata=target_metadata,
+        compare_type=compare_type,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
     )
@@ -32,7 +45,9 @@ def run_migrations_offline() -> None:
 
 
 def do_run_migrations(connection) -> None:
-    context.configure(connection=connection, target_metadata=target_metadata)
+    context.configure(
+        connection=connection, target_metadata=target_metadata, compare_type=compare_type
+    )
     with context.begin_transaction():
         context.run_migrations()
 

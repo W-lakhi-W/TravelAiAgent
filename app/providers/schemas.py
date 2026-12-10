@@ -284,6 +284,7 @@ class HotelRoomRate(ProviderModel):
     mapped_room_id: str | None = None
     room_name: str | None = None
     offer_id: str | None = None
+    verification_offer_id: str | None = None
     board_name: str | None = None
     total_price: Decimal | None = Field(default=None, ge=0)
     currency: CurrencyCode | None = None
@@ -344,6 +345,7 @@ class FlightOffer(ProviderModel):
     """A retrieved flight offer; not a booking or guarantee of continuing validity."""
 
     offer_id: str
+    verification_offer_id: str | None = None
     provider: str
     source_mode: Literal["sandbox", "live", "estimate"]
     price: Decimal = Field(ge=0)
@@ -357,6 +359,7 @@ class FlightOffer(ProviderModel):
     fare_conditions: dict[str, Any] = Field(default_factory=dict)
     expires_at: AwareDatetime | None = None
     is_expired: bool | None = None
+    payment_requirements: dict[str, Any] = Field(default_factory=dict)
 
 
 class FlightSearchResult(ProviderModel):

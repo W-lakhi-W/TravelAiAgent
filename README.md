@@ -1,6 +1,6 @@
 # Travel AI Agent Backend
 
-A modular FastAPI backend foundation for an AI travel assistant. It includes an app-scoped provider layer and a PostgreSQL persistence foundation for users, preferences, conversations, trips, offers, bookings, passengers, guests, payments, and status history. Booking/payment APIs, provider booking integrations, authentication endpoints, and AI planning workflows are not enabled in this phase.
+A modular FastAPI backend foundation for an AI travel assistant. It includes authenticated travel search, offer verification, carefully gated booking workflows, provider integrations, and PostgreSQL persistence for users, trips, offers, bookings, passengers, guests, payments, and status history.
 
 ## Stack
 
@@ -166,13 +166,13 @@ ruff format --check .
 
 ## Provider policies and limitations
 
-- Open-Meteo's public API is for non-commercial use and requires CC BY 4.0 attribution. The adapter enforces its published free request windows; use an appropriately licensed endpoint for commercial workloads. [Terms](https://open-meteo.com/en/terms) · [Attribution](https://open-meteo.com/en/license)
-- OpenTripMap's free plan is non-commercial and documents 5,000 requests per day and 10 requests per second. Its results can carry ODbL or source-specific licensing. [Plans](https://dev.opentripmap.org/price) · [API and data terms](https://dev.opentripmap.org/product)
+- Open-Meteo's public API is for non-commercial use and requires CC BY 4.0 attribution. The adapter enforces its published free request windows; use an appropriately licensed endpoint for commercial workloads. [Terms](https://open-meteo.com/en/terms) Â· [Attribution](https://open-meteo.com/en/license)
+- OpenTripMap's free plan is non-commercial and documents 5,000 requests per day and 10 requests per second. Its results can carry ODbL or source-specific licensing. [Plans](https://dev.opentripmap.org/price) Â· [API and data terms](https://dev.opentripmap.org/product)
 - Public Nominatim is limited to one request per second across the application, requires an identifying User-Agent, caching, and visible OSM attribution. This adapter supports complete user queries and reverse geocoding; do not use it for autocomplete or systematic/bulk lookups. The public Nominatim service must not be automatically invoked by an LLM tool. [Usage policy](https://operations.osmfoundation.org/policies/nominatim/)
-- OpenStreetMap data is ODbL. Show “© OpenStreetMap contributors” where the data appears. The adapter queries named nearby features via Overpass; it does not proxy map tiles. [Attribution and licence](https://www.openstreetmap.org/copyright)
+- OpenStreetMap data is ODbL. Show â€œÂ© OpenStreetMap contributorsâ€ where the data appears. The adapter queries named nearby features via Overpass; it does not proxy map tiles. [Attribution and licence](https://www.openstreetmap.org/copyright)
 - The public OSRM demo is best-effort, non-commercial, and asks clients not to exceed one request per second. Point `OSRM_BASE_URL` at an appropriately operated service for production traffic. [Demo server policy](https://github.com/Project-OSRM/osrm-backend/wiki/Demo-server)
-- OpenSky access limits depend on authentication and may change. OAuth client credentials are optional; the adapter honors `429` and does not promise coverage or availability. [REST API](https://openskynetwork.github.io/opensky-api/rest.html) · [Access FAQ](https://dev.opensky-network.org/about/faq)
-- REST Countries currently uses v5 bearer authentication and has a free monthly request quota. Its adapter is disabled until a key is configured. [API documentation](https://restcountries.com/docs/countries) · [Plans](https://restcountries.com/plans)
+- OpenSky access limits depend on authentication and may change. OAuth client credentials are optional; the adapter honors `429` and does not promise coverage or availability. [REST API](https://openskynetwork.github.io/opensky-api/rest.html) Â· [Access FAQ](https://dev.opensky-network.org/about/faq)
+- REST Countries currently uses v5 bearer authentication and has a free monthly request quota. Its adapter is disabled until a key is configured. [API documentation](https://restcountries.com/docs/countries) Â· [Plans](https://restcountries.com/plans)
 - Nager.Date uses its current v4 endpoint. [API examples and version note](https://github.com/nager/Nager.Date/blob/main/doc/examples/rest-api.md)
 - Groq tool calls are returned as typed data for an application service to validate and execute; the provider never executes tools itself. [Chat completion API](https://console.groq.com/docs/api-reference)
 - SerpApi flight-price discovery is optional and depends on the configured account quota/plan. Its returned results are search estimates, not guaranteed fares or ticket availability. LiteAPI is optional and the adapter only submits rate searches using the configured sandbox key; it does not prebook or book.
@@ -211,7 +211,7 @@ The shared HTTPX client is application-scoped and closed at shutdown. Request/co
 
 To add a provider, implement the domain Protocol using the normalized Pydantic result types, inject the shared HTTP client, register its explicit selection in the factory, and cover it with HTTPX `MockTransport` tests. Do not put vendor SDK calls in services or the agent orchestrator.
 
-Current live discovery adapters are SerpApi/Google Flights, LiteAPI hotel rate search, Open-Meteo forecast, Nominatim geocoding and OpenTripMap attractions. They do not perform bookings or payments. Hotel rate payload normalization remains limited to the current adapter schema and should be completed against a credentialed account response before exposing it as a public API contract. Duffel configuration is reserved for a future adapter; Duffel is not currently selectable or called. No external API is needed for the default test suite.
+Current adapters include Duffel sandbox flight offers, LiteAPI hotel rate search, Open-Meteo forecast, Nominatim geocoding, and OpenTripMap attractions. Flight and hotel offers can be refreshed before a later booking phase. Verification and LiteAPI prebook do not confirm bookings or process payments. No external API is needed for the default test suite.
 
 ## Phase 7 travel data APIs
 
@@ -225,11 +225,11 @@ The authenticated read-only endpoints are:
 
 Use an authenticated bearer token. Responses use `ProviderResult`: source/provider, retrieved timestamp, normalized data, warnings, and currency when applicable. The defaults remain mock mode; select providers with `WEATHER_PROVIDER=open_meteo`, `GEOCODING_PROVIDER=nominatim`, `ATTRACTIONS_PROVIDER=opentripmap`, and `HOLIDAYS_PROVIDER=nager_date`. The OpenTripMap API key is required only when that provider is selected. Blank optional secret settings are treated as unset.
 
-Open-Meteo returns hourly and daily forecasts for up to 16 days, with timezone and the supported temperature, apparent temperature, precipitation, probability, wind, and weather-code fields. The public endpoint is non-commercial and should be used only under its published terms and attribution requirements. [Official forecast documentation](https://open-meteo.com/en/docs) � [Terms and attribution](https://open-meteo.com/en/terms).
+Open-Meteo returns hourly and daily forecasts for up to 16 days, with timezone and the supported temperature, apparent temperature, precipitation, probability, wind, and weather-code fields. The public endpoint is non-commercial and should be used only under its published terms and attribution requirements. [Official forecast documentation](https://open-meteo.com/en/docs) · [Terms and attribution](https://open-meteo.com/en/terms).
 
-Nominatim supports complete forward queries and reverse geocoding, never autocomplete. It sends the configured identifiable User-Agent and optional contact string, caches successful reads, and applies a shared one-request-per-second limiter. The in-process limiter applies per app process; configure the existing Redis limiter for multi-worker deployments. Show `� OpenStreetMap contributors` attribution and follow ODbL requirements. Do not submit confidential addresses or use the public service for bulk lookups. [Search API](https://nominatim.org/release-docs/latest/api/Search/) � [Usage policy](https://operations.osmfoundation.org/policies/nominatim/).
+Nominatim supports complete forward queries and reverse geocoding, never autocomplete. It sends the configured identifiable User-Agent and optional contact string, caches successful reads, and applies a shared one-request-per-second limiter. The in-process limiter applies per app process; configure the existing Redis limiter for multi-worker deployments. Show `© OpenStreetMap contributors` attribution and follow ODbL requirements. Do not submit confidential addresses or use the public service for bulk lookups. [Search API](https://nominatim.org/release-docs/latest/api/Search/) · [Usage policy](https://operations.osmfoundation.org/policies/nominatim/).
 
-OpenTripMap uses the documented `apikey` query parameter and Places radius/XID endpoints. Nearby results support category filtering on normalized categories; details are optional and may be absent. The key is a `SecretStr`, excluded from logs and response models. [Official product documentation](https://dev.opentripmap.org/product) � [Official request examples](https://dev.opentripmap.org/examples).
+OpenTripMap uses the documented `apikey` query parameter and Places radius/XID endpoints. Nearby results support category filtering on normalized categories; details are optional and may be absent. The key is a `SecretStr`, excluded from logs and response models. [Official product documentation](https://dev.opentripmap.org/product) · [Official request examples](https://dev.opentripmap.org/examples).
 
 Nager.Date uses Community API v4 at `/api/v4/Holidays/{countryCode}/{year}` and does not require a key. Results normalize national-holiday status, subdivision codes, and holiday types. [Official v4 response contract](https://github.com/nager/Nager.Date/blob/main/doc/examples/rest-api.md).
 
@@ -330,4 +330,79 @@ A normalized response has this shape (the placeholders below are values LiteAPI 
 }
 ```
 
-The offer ID is retained for a later rate verification step. It is not a booking confirmation, and this implementation does not call LiteAPI prebook, booking, or cancellation endpoints.
+The response includes `verification_offer_id`, an opaque application ID bound to the authenticated owner. Keep it for the verification endpoint; do not send the supplier ID from a client. Search IDs, dates, occupancy, room mapping, original price, and currency are saved for audit. It is not a booking confirmation. LiteAPI sandbox data may not reflect live prices or inventory.
+
+
+### Flight and hotel price verification
+
+Searches made through the authenticated API or AI tools save each selectable Duffel flight or LiteAPI room rate with its source offer ID, original price/currency, search context, and authenticated owner. Each result includes an opaque `verification_offer_id`; use that value as `{offer_id}` in the endpoint paths below. Previously saved rows without an owner cannot be verified.
+
+```http
+POST /api/v1/flights/offers/{offer_id}/verify
+POST /api/v1/hotels/offers/{offer_id}/verify
+GET  /api/v1/price-verifications/{verification_id}
+POST /api/v1/price-verifications/{verification_id}/approve
+```
+
+The flight operation calls Duffel `GET /air/offers/{offer_id}` with the configured `Duffel-Version` and requests available services. Duffel sandbox mode is required by the current provider configuration. A refreshed offer is not guaranteed to remain available at final booking.
+
+The hotel operation calls LiteAPI `POST https://book.liteapi.travel/v3.0/rates/prebook` with `offerId` and `usePaymentSdk: false`. LiteAPI prebook is not a confirmed room reservation. Booking requires the separate sandbox-only flow documented below. This operation is a non-idempotent supplier POST and is never retried automatically. Repeated application verification requests within the five-minute freshness window return the audited result instead of creating another prebook.
+
+Prices are compared with `Decimal`. A currency mismatch fails verification because no exchange-rate conversion is configured. Any price difference, increase or decrease, requires explicit approval. Submit the exact returned amount and currency:
+
+```json
+{
+  "verified_price": "13500.00",
+  "currency": "INR"
+}
+```
+
+The approval is authenticated, owner-checked, time-limited to the verification freshness window, and bound to that exact verification and amount. A later verification supersedes prior approvals. Approval only records consent to the changed offer; it does not start booking or payment. The verification response distinguishes `verified`, `price_changed`, `unavailable`, `expired`, and `failed`; no failed state is presented as verified. `GET` returns only the authenticated user's verification history.
+
+Example unchanged-price response:
+
+```json
+{
+  "verification_id": "<UUID>",
+  "offer_id": "<owned offer UUID>",
+  "provider": "duffel",
+  "offer_type": "flight",
+  "verification_status": "verified",
+  "original_price": "12000.00",
+  "verified_price": "12000.00",
+  "currency": "INR",
+  "price_difference": "0.00",
+  "price_difference_percentage": "0.000000",
+  "price_changed": false,
+  "requires_user_approval": false,
+  "availability_status": "available"
+}
+```
+
+A changed-price response uses `verification_status: "price_changed"`, includes the updated amount and difference, and sets `requires_user_approval: true`. Expired or unavailable offers block approval. A supplier timeout or malformed response is recorded as `failed`; mocked tests do not demonstrate live provider connectivity.
+
+### Phase 11: controlled booking workflows
+
+Booking creation is an authenticated, explicit API action. The caller must submit the exact offer, fresh Phase 10 `verification_id`, verified price and currency, and an `Idempotency-Key` of 8–160 characters. Changed prices require the existing owner-bound approval first. Passenger profiles are stored under the authenticated account via `POST /api/v1/passengers`; flight booking requests reference only those profile IDs. Each profile needs a date of birth, title, gender, email, and phone. Required passenger count and type must match the original offer. The implementation does not persist passport document numbers.
+
+Duffel order creation is hold-only. If the verified offer requires instant payment, the request stops before supplier order creation because this application does not implement a payment intent. A Duffel order response is never treated as ticketed or payment-complete: the local state is `payment_pending` unless supplier evidence establishes otherwise. Flight booking requests use the original stored Duffel offer ID.
+
+Hotel booking is disabled by default and can only be enabled for explicit LiteAPI sandbox testing with `LITEAPI_SANDBOX_BOOKING_ENABLED=true`; production configuration rejects that setting. Booking requires a valid prebook ID, `ACC_CREDIT_CARD` sandbox method from the provider, exact approved price, guest names/contact, and the literal `confirm_booking: true`. It uses LiteAPI's sandbox account-card method and stores no card details. A supplier response must contain a booking ID, sandbox marker, and confirmed status before the local booking is marked confirmed. Live hotel booking and unsupported payment methods are blocked.
+
+Both workflows persist a local request before calling the supplier, scope idempotency keys to the account, compare request fingerprints, and do not retry supplier booking POSTs. Reusing the same key and payload returns the existing record; changing the payload returns HTTP 409. Timeouts and malformed/uncertain supplier responses remain marked for reconciliation. `POST /api/v1/bookings/{id}/reconcile` queries the supplier when a reference or documented LiteAPI `clientReference` lookup is available; it never creates another booking. Where a supplier lookup cannot resolve the outcome, the record remains uncertain for manual investigation.
+
+Booking reads and cancellation operations enforce ownership. Cancellation is a two-step flow: `POST /api/v1/bookings/{id}/cancel` returns fresh provider conditions, then `/cancel/confirm` requires the exact Duffel quote and refund terms or a fingerprint of LiteAPI's current cancellation policy. A provider-confirmed cancellation is recorded separately from payment/refund status; charges may apply and refunds can be processed later. No refund completion is implied. The AI agent exposes read-only booking status only; it cannot approve, create, or cancel a booking.
+
+Provider documentation: [Duffel create order](https://duffel.com/docs/api/v2/orders/create-order), [Duffel cancellation](https://duffel.com/docs/guides/cancelling-an-order), [LiteAPI rate booking](https://docs.nuitee.com/reference/post_rates-book), [LiteAPI booking lookup](https://docs.nuitee.com/reference/listbookings), and [LiteAPI cancellation](https://docs.nuitee.com/reference/put_bookings-bookingid).
+
+### Phase 12: Razorpay payment primitives and current limitation
+
+Payment credentials use `SecretStr` settings. Development defaults to `PAYMENT_PROVIDER=mock`; set `PAYMENT_PROVIDER=razorpay`, `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, and `RAZORPAY_WEBHOOK_SECRET` to configure Razorpay. `RAZORPAY_TEST_MODE=true` is the default and requires an `rzp_test_` key ID. `RAZORPAY_BASE_URL` must use HTTPS and defaults to `https://api.razorpay.com/v1`; `RAZORPAY_CURRENCY` defaults to `INR`. Keep the API key secret and webhook secret in the deployment secret store, not source control. `.env.example` contains blank placeholders only.
+
+The payment API surface is `POST /api/v1/payments/orders`, `POST /api/v1/payments/verify`, `POST /api/v1/payments/webhooks/razorpay`, `GET /api/v1/payments/{payment_id}`, and `POST /api/v1/payments/{payment_id}/refund`. User endpoints require authentication and owner checks; order/refund requests require `Idempotency-Key`. The order endpoint accepts only a booking ID and derives amount/currency from the stored booking. Razorpay amounts are converted to integer subunits without float arithmetic (INR 100.00 becomes 10000 paise). The checkout signature is verified against the stored Razorpay order ID and secret, then the backend fetches the payment to verify the order, exact amount, currency, and provider state. A browser callback alone never marks a payment captured.
+
+Webhook handling validates `X-Razorpay-Signature` against the exact raw request bytes with HMAC-SHA256 and requires `x-razorpay-event-id`. Event IDs are durably deduplicated; signed events update payment state transactionally and protect captured/refunded states from late pending, authorized, or failed events. Payment status history and refund records are separate from booking status. Refunds require captured payments, owner authorization, exact currency subunits, idempotency, and provider confirmation; a Razorpay refund does not cancel or refund the airline/hotel supplier reservation.
+
+**Customer checkout is currently blocked intentionally.** Duffel creates an unpaid hold and this application has no Duffel payment/capture operation. LiteAPI currently uses its sandbox `ACC_CREDIT_CARD` simulation and cannot consume a Razorpay transaction. Therefore neither Phase 11 supplier has an end-to-end customer-charge and supplier-settlement sequence. `POST /payments/orders` returns `409 supplier_payment_coordination_unavailable` before creating a Razorpay order unless a future trusted supplier integration explicitly marks the booking payable. This phase implements gateway primitives, verification, webhook processing, refunds, and reconciliation, but does not claim that travelers can currently pay for these bookings. Live gateway transactions and supplier settlement remain unverified and disabled by the active booking workflows.
+
+Razorpay references: [Create an Order](https://razorpay.com/docs/api/orders/create/), [payment signature verification](https://razorpay.com/docs/payments/payment-gateway/web-integration/standard/integration-steps/), [webhooks and event deduplication](https://razorpay.com/docs/webhooks/), and [refunds](https://razorpay.com/docs/api/refunds/).

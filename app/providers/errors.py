@@ -30,6 +30,14 @@ class ProviderNotFoundError(ProviderError):
     """Provider reports that a requested resource does not exist."""
 
 
+class ProviderOfferExpired(ProviderError):
+    """Provider reports that a searched offer expired or became stale."""
+
+
+class ProviderOutcomeUnknown(ProviderError):
+    """A mutating provider operation returned an ambiguous or malformed response."""
+
+
 class ProviderRateLimited(ProviderError):
     """Provider rejected a request due to rate limits."""
 

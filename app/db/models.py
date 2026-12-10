@@ -359,6 +359,9 @@ class FlightOffer(Base):
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), index=True
+    )
     trip_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("trips.id", ondelete="RESTRICT")
     )
@@ -400,6 +403,9 @@ class HotelOffer(Base):
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), index=True
+    )
     trip_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("trips.id", ondelete="RESTRICT")
     )
@@ -426,6 +432,80 @@ class HotelOffer(Base):
     @validates("provider_metadata")
     def sanitize_metadata(self, _key: str, value: dict[str, Any] | None) -> dict[str, Any]:
         return _clean_metadata(value)
+
+
+class PriceVerificationStatus(StrEnum):
+    VERIFIED = "verified"
+    PRICE_CHANGED = "price_changed"
+    UNAVAILABLE = "unavailable"
+    EXPIRED = "expired"
+    FAILED = "failed"
+
+
+class PriceVerification(TimestampMixin, Base):
+    """Auditable supplier offer refresh; approvals never create a booking."""
+
+    __tablename__ = "price_verifications"
+    __table_args__ = (
+        CheckConstraint(
+            "(flight_offer_id IS NOT NULL AND hotel_offer_id IS NULL) OR "
+            "(flight_offer_id IS NULL AND hotel_offer_id IS NOT NULL)",
+            name="ck_price_verifications_one_offer",
+        ),
+        CheckConstraint("original_price >= 0", name="ck_price_verifications_original_price"),
+        CheckConstraint(
+            "verified_price IS NULL OR verified_price >= 0",
+            name="ck_price_verifications_verified_price",
+        ),
+        Index("ix_price_verifications_user_created", "user_id", "created_at"),
+        Index("ix_price_verifications_flight_offer", "flight_offer_id", "created_at"),
+        Index("ix_price_verifications_hotel_offer", "hotel_offer_id", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    flight_offer_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("flight_offers.id", ondelete="RESTRICT")
+    )
+    hotel_offer_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("hotel_offers.id", ondelete="RESTRICT")
+    )
+    provider: Mapped[str] = mapped_column(String(80), nullable=False)
+    offer_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    status: Mapped[PriceVerificationStatus] = mapped_column(
+        _enum(PriceVerificationStatus, "price_verification_status"), nullable=False
+    )
+    original_price: Mapped[Decimal] = mapped_column(Numeric(14, 4), nullable=False)
+    original_currency: Mapped[str] = mapped_column(String(3), nullable=False)
+    verified_price: Mapped[Decimal | None] = mapped_column(Numeric(14, 4))
+    verified_currency: Mapped[str | None] = mapped_column(String(3))
+    price_difference: Mapped[Decimal | None] = mapped_column(Numeric(14, 4))
+    percentage_difference: Mapped[Decimal | None] = mapped_column(Numeric(14, 6))
+    original_expiry: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    new_expiry: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    verified_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    valid_until: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    provider_reference: Mapped[str | None] = mapped_column(String(240))
+    availability_status: Mapped[str] = mapped_column(String(24), nullable=False)
+    conditions_changed: Mapped[bool] = mapped_column(
+        nullable=False, default=False, server_default=text("false")
+    )
+    warnings: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+    )
+    provider_details: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
+    failure_reason: Mapped[str | None] = mapped_column(String(240))
+    superseded: Mapped[bool] = mapped_column(
+        nullable=False, default=False, server_default=text("false")
+    )
+    approval_status: Mapped[str] = mapped_column(String(16), nullable=False, default="not_required")
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    approved_price: Mapped[Decimal | None] = mapped_column(Numeric(14, 4))
+    approved_currency: Mapped[str | None] = mapped_column(String(3))
 
 
 class FlightBooking(TimestampMixin, Base):
@@ -474,6 +554,20 @@ class FlightBooking(TimestampMixin, Base):
         server_default=PaymentStatus.PENDING.value,
     )
     idempotency_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    verification_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("price_verifications.id", ondelete="RESTRICT")
+    )
+    request_fingerprint: Mapped[str | None] = mapped_column(String(64))
+    reconciliation_required: Mapped[bool] = mapped_column(
+        nullable=False, default=False, server_default=text("false")
+    )
+    cancellation_status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="not_requested", server_default="not_requested"
+    )
+    provider_metadata: Mapped[dict[str, Any]] = mapped_column(
+        "metadata", JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
+    failure_reason: Mapped[str | None] = mapped_column(String(240))
 
     user: Mapped[User] = relationship(back_populates="flight_bookings", lazy="raise")
     trip: Mapped[Trip | None] = relationship(
@@ -530,6 +624,20 @@ class HotelBooking(TimestampMixin, Base):
         server_default=PaymentStatus.PENDING.value,
     )
     idempotency_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    verification_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("price_verifications.id", ondelete="RESTRICT")
+    )
+    request_fingerprint: Mapped[str | None] = mapped_column(String(64))
+    reconciliation_required: Mapped[bool] = mapped_column(
+        nullable=False, default=False, server_default=text("false")
+    )
+    cancellation_status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="not_requested", server_default="not_requested"
+    )
+    provider_metadata: Mapped[dict[str, Any]] = mapped_column(
+        "metadata", JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
+    failure_reason: Mapped[str | None] = mapped_column(String(240))
 
     user: Mapped[User] = relationship(back_populates="hotel_bookings", lazy="raise")
     trip: Mapped[Trip | None] = relationship(
@@ -541,11 +649,17 @@ class HotelBooking(TimestampMixin, Base):
 
 class Passenger(Base):
     __tablename__ = "passengers"
-    __table_args__ = (Index("ix_passengers_flight_booking", "flight_booking_id"),)
+    __table_args__ = (
+        Index("ix_passengers_flight_booking", "flight_booking_id"),
+        Index("ix_passengers_user_id", "user_id"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    flight_booking_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True), ForeignKey("flight_bookings.id", ondelete="RESTRICT"), nullable=False
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), index=True
+    )
+    flight_booking_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("flight_bookings.id", ondelete="RESTRICT")
     )
     first_name: Mapped[str] = mapped_column(String(100), nullable=False)
     last_name: Mapped[str] = mapped_column(String(100), nullable=False)
@@ -557,11 +671,17 @@ class Passenger(Base):
         server_default=PassengerType.ADULT.value,
     )
     passport_country: Mapped[str | None] = mapped_column(String(2))
+    title: Mapped[str | None] = mapped_column(String(12))
+    gender: Mapped[str | None] = mapped_column(String(1))
+    email: Mapped[str | None] = mapped_column(String(320))
+    phone_number: Mapped[str | None] = mapped_column(String(40))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
 
-    flight_booking: Mapped[FlightBooking] = relationship(back_populates="passengers", lazy="raise")
+    flight_booking: Mapped[FlightBooking | None] = relationship(
+        back_populates="passengers", lazy="raise"
+    )
 
 
 class HotelGuest(Base):
@@ -580,6 +700,9 @@ class HotelGuest(Base):
         default=GuestType.ADULT,
         server_default=GuestType.ADULT.value,
     )
+    email: Mapped[str | None] = mapped_column(String(320))
+    phone_number: Mapped[str | None] = mapped_column(String(40))
+    occupancy_number: Mapped[int | None] = mapped_column(Integer)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -612,6 +735,8 @@ class Payment(TimestampMixin, Base):
         ),
         Index("ix_payments_user_created", "user_id", "created_at"),
         UniqueConstraint("provider", "provider_payment_id", name="uq_payments_provider_ref"),
+        UniqueConstraint("provider", "razorpay_order_id", name="uq_payments_provider_order"),
+        UniqueConstraint("user_id", "idempotency_key", name="uq_payments_user_idempotency"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -622,6 +747,7 @@ class Payment(TimestampMixin, Base):
     hotel_booking_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True))
     provider: Mapped[str] = mapped_column(String(80), nullable=False)
     provider_payment_id: Mapped[str | None] = mapped_column(String(240))
+    razorpay_order_id: Mapped[str | None] = mapped_column(String(240))
     amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
     currency: Mapped[str] = mapped_column(String(3), nullable=False)
     payment_status: Mapped[PaymentStatus] = mapped_column(
@@ -629,6 +755,18 @@ class Payment(TimestampMixin, Base):
         nullable=False,
         default=PaymentStatus.PENDING,
         server_default=PaymentStatus.PENDING.value,
+    )
+    verification_status: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="pending", server_default="pending"
+    )
+    idempotency_key: Mapped[str | None] = mapped_column(String(160))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    reconciliation_required: Mapped[bool] = mapped_column(
+        nullable=False, default=False, server_default=text("false")
+    )
+    refund_reference: Mapped[str | None] = mapped_column(String(240))
+    provider_metadata: Mapped[dict[str, Any]] = mapped_column(
+        "metadata", JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
     )
 
     user: Mapped[User] = relationship(back_populates="payments", lazy="raise")
@@ -643,6 +781,73 @@ class Payment(TimestampMixin, Base):
         foreign_keys=[hotel_booking_id],
         viewonly=True,
         lazy="raise",
+    )
+
+
+class PaymentRefund(TimestampMixin, Base):
+    __tablename__ = "payment_refunds"
+    __table_args__ = (
+        UniqueConstraint("payment_id", "idempotency_key", name="uq_payment_refunds_idempotency"),
+        UniqueConstraint("provider", "provider_refund_id", name="uq_payment_refunds_provider_ref"),
+        CheckConstraint("amount > 0", name="ck_payment_refunds_amount"),
+        Index("ix_payment_refunds_payment_created", "payment_id", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    payment_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("payments.id", ondelete="RESTRICT"), nullable=False
+    )
+    provider: Mapped[str] = mapped_column(String(80), nullable=False)
+    provider_refund_id: Mapped[str | None] = mapped_column(String(240))
+    idempotency_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    currency: Mapped[str] = mapped_column(String(3), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="pending")
+    reconciliation_required: Mapped[bool] = mapped_column(
+        nullable=False, default=False, server_default=text("false")
+    )
+    provider_metadata: Mapped[dict[str, Any]] = mapped_column(
+        "metadata", JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
+
+    payment: Mapped[Payment] = relationship(lazy="raise")
+
+
+class PaymentStatusHistory(Base):
+    __tablename__ = "payment_status_history"
+    __table_args__ = (
+        Index("ix_payment_status_history_payment_created", "payment_id", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    payment_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("payments.id", ondelete="RESTRICT"), nullable=False
+    )
+    previous_status: Mapped[str | None] = mapped_column(String(24))
+    new_status: Mapped[str] = mapped_column(String(24), nullable=False)
+    source: Mapped[str] = mapped_column(String(24), nullable=False)
+    reason: Mapped[str | None] = mapped_column(String(240))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class PaymentWebhookEvent(Base):
+    __tablename__ = "payment_webhook_events"
+    __table_args__ = (
+        UniqueConstraint("provider", "event_id", name="uq_payment_webhook_provider_event"),
+        Index("ix_payment_webhook_events_created", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    provider: Mapped[str] = mapped_column(String(80), nullable=False)
+    event_id: Mapped[str] = mapped_column(String(240), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(80), nullable=False)
+    subject_id: Mapped[str | None] = mapped_column(String(240))
+    processing_status: Mapped[str] = mapped_column(String(24), nullable=False, default="received")
+    processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
     )
 
 

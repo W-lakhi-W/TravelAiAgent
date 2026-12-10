@@ -24,7 +24,11 @@ from app.db.repositories import FlightBookingRepository, HotelBookingRepository
 
 FLIGHT_TRANSITIONS: dict[FlightBookingStatus, frozenset[FlightBookingStatus]] = {
     FlightBookingStatus.PENDING: frozenset(
-        {FlightBookingStatus.PRICE_VERIFICATION, FlightBookingStatus.FAILED}
+        {
+            FlightBookingStatus.PRICE_VERIFICATION,
+            FlightBookingStatus.BOOKING_IN_PROGRESS,
+            FlightBookingStatus.FAILED,
+        }
     ),
     FlightBookingStatus.PRICE_VERIFICATION: frozenset(
         {FlightBookingStatus.PAYMENT_PENDING, FlightBookingStatus.FAILED}
@@ -33,7 +37,11 @@ FLIGHT_TRANSITIONS: dict[FlightBookingStatus, frozenset[FlightBookingStatus]] = 
         {FlightBookingStatus.BOOKING_IN_PROGRESS, FlightBookingStatus.FAILED}
     ),
     FlightBookingStatus.BOOKING_IN_PROGRESS: frozenset(
-        {FlightBookingStatus.CONFIRMED, FlightBookingStatus.FAILED}
+        {
+            FlightBookingStatus.CONFIRMED,
+            FlightBookingStatus.PAYMENT_PENDING,
+            FlightBookingStatus.FAILED,
+        }
     ),
     FlightBookingStatus.CONFIRMED: frozenset(
         {FlightBookingStatus.CANCELLATION_PENDING, FlightBookingStatus.MODIFICATION_PENDING}
@@ -50,7 +58,11 @@ FLIGHT_TRANSITIONS: dict[FlightBookingStatus, frozenset[FlightBookingStatus]] = 
 
 HOTEL_TRANSITIONS: dict[HotelBookingStatus, frozenset[HotelBookingStatus]] = {
     HotelBookingStatus.PENDING: frozenset(
-        {HotelBookingStatus.PRICE_VERIFICATION, HotelBookingStatus.FAILED}
+        {
+            HotelBookingStatus.PRICE_VERIFICATION,
+            HotelBookingStatus.BOOKING_IN_PROGRESS,
+            HotelBookingStatus.FAILED,
+        }
     ),
     HotelBookingStatus.PRICE_VERIFICATION: frozenset(
         {HotelBookingStatus.PAYMENT_PENDING, HotelBookingStatus.FAILED}

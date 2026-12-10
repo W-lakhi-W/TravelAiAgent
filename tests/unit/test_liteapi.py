@@ -135,6 +135,64 @@ def provider(client: httpx.AsyncClient, **kwargs) -> LiteAPIProvider:
     )
 
 
+@pytest.mark.asyncio
+async def test_prebook_rate_sends_one_request_without_payment_sdk():
+    seen = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(
+            200,
+            json={"data": {"prebookId": "pre_123", "price": "101.25", "currency": "USD"}},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await provider(client, retries=3).prebook_rate("offer_123")
+
+    assert len(seen) == 1
+    assert seen[0].method == "POST"
+    assert seen[0].url == "https://book.liteapi.travel/v3.0/rates/prebook"
+    assert seen[0].headers["X-API-Key"] == "sandbox-secret"
+    assert json.loads(seen[0].content) == {"offerId": "offer_123", "usePaymentSdk": False}
+    assert result["prebook_id"] == "pre_123"
+    assert result["price"] == Decimal("101.25")
+    assert result["currency"] == "USD"
+
+
+@pytest.mark.asyncio
+async def test_sandbox_book_rate_uses_account_card_and_never_retries():
+    seen = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"data": {"bookingId": "hotel_123", "status": "CONFIRMED"}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        adapter = provider(client, retries=4, source_mode="sandbox")
+        result = await adapter.book_rate(
+            prebook_id="pre_123",
+            client_reference="local_123",
+            holder={"firstName": "A", "lastName": "B", "email": "a@example.com"},
+            guests=[
+                {
+                    "occupancy_number": 1,
+                    "first_name": "A",
+                    "last_name": "B",
+                    "email": "a@example.com",
+                }
+            ],
+        )
+
+    assert len(seen) == 1
+    assert seen[0].method == "POST"
+    assert seen[0].url.path == "/v3.0/rates/book"
+    body = json.loads(seen[0].content)
+    assert body["prebookId"] == "pre_123"
+    assert body["clientReference"] == "local_123"
+    assert body["payment"] == {"method": "ACC_CREDIT_CARD"}
+    assert result["bookingId"] == "hotel_123"
+
+
 def test_hotel_search_validation_and_all_supported_location_modes():
     HotelSearchInput(**search_request())
     HotelSearchInput(**search_request(city_name=None, country_code=None, hotel_ids=["lp1"]))

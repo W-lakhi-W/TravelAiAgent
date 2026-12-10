@@ -1,12 +1,22 @@
 """Register only enabled, implemented read-only travel lookup tools."""
 
 from typing import Any
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agent.registry import AgentContext, ToolDefinition, ToolRegistry
 from app.core.config import Settings
+from app.db.models import Payment
 from app.providers.registry import ProviderRegistry
+from app.services.booking_execution import BookingStatusService
+from app.services.offer_storage import store_flight_search, store_hotel_search
+from app.services.price_verification import (
+    FlightPriceVerificationService,
+    HotelPriceVerificationService,
+)
 from app.services.provider_search import (
     AttractionsInput,
     AttractionsService,
@@ -99,8 +109,23 @@ class SearchHotelsArgs(_ToolArgs):
     )
 
 
+class VerifyOfferArgs(_ToolArgs):
+    offer_id: UUID
+
+
+class BookingStatusArgs(_ToolArgs):
+    booking_id: UUID
+
+
+class PaymentStatusArgs(_ToolArgs):
+    payment_id: UUID
+
+
 def register_travel_tools(
-    registry: ToolRegistry, providers: ProviderRegistry, settings: Settings
+    registry: ToolRegistry,
+    providers: ProviderRegistry,
+    settings: Settings,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
 ) -> None:
     """Expose tools only for explicitly selected live implementations."""
 
@@ -110,10 +135,14 @@ def register_travel_tools(
 
     if settings.flight_provider == "duffel":
 
-        async def search_flights(_context: AgentContext, args: SearchFlightsArgs) -> dict[str, Any]:
+        async def search_flights(context: AgentContext, args: SearchFlightsArgs) -> dict[str, Any]:
+            request = FlightSearchInput(**args.model_dump())
             result = await FlightSearchService(providers.flights, provider_name="duffel").search(
-                FlightSearchInput(**args.model_dump())
+                request
             )
+            if session_factory is not None:
+                async with session_factory() as session:
+                    result = await store_flight_search(session, context.user_id, request, result)
             return result.model_dump(mode="json")
 
         register(
@@ -131,10 +160,14 @@ def register_travel_tools(
 
     if settings.hotel_provider == "liteapi":
 
-        async def search_hotels(_context: AgentContext, args: SearchHotelsArgs) -> dict[str, Any]:
+        async def search_hotels(context: AgentContext, args: SearchHotelsArgs) -> dict[str, Any]:
+            request = HotelSearchInput(**args.model_dump())
             result = await HotelSearchService(providers.hotels, provider_name="liteapi").search(
-                HotelSearchInput(**args.model_dump())
+                request
             )
+            if session_factory is not None:
+                async with session_factory() as session:
+                    result = await store_hotel_search(session, context.user_id, request, result)
             return result.model_dump(mode="json")
 
         register(
@@ -150,6 +183,102 @@ def register_travel_tools(
             ),
             SearchHotelsArgs,
             search_hotels,
+        )
+
+    if session_factory is not None and settings.flight_provider == "duffel":
+
+        async def verify_flight_offer(
+            context: AgentContext, args: VerifyOfferArgs
+        ) -> dict[str, Any]:
+            async with session_factory() as session:
+                result = await FlightPriceVerificationService(session, providers).verify(
+                    context.user_id, args.offer_id
+                )
+                await session.commit()
+                return result
+
+        register(
+            "verify_flight_offer",
+            (
+                "Refresh a Duffel flight offer owned by the authenticated user. Reports current "
+                "supplier price and expiry; price changes require explicit user approval. This "
+                "never books or pays."
+            ),
+            VerifyOfferArgs,
+            verify_flight_offer,
+        )
+
+    if session_factory is not None and settings.hotel_provider == "liteapi":
+
+        async def verify_hotel_offer(
+            context: AgentContext, args: VerifyOfferArgs
+        ) -> dict[str, Any]:
+            async with session_factory() as session:
+                result = await HotelPriceVerificationService(session, providers).verify(
+                    context.user_id, args.offer_id
+                )
+                await session.commit()
+                return result
+
+        register(
+            "verify_hotel_offer",
+            (
+                "Prebook and revalidate a LiteAPI hotel rate owned by the authenticated user. "
+                "Reports updated price and cancellation status where available; a price change "
+                "requires explicit user approval. Prebook is not a confirmed reservation and "
+                "does not capture payment. Never approve a price for the user."
+            ),
+            VerifyOfferArgs,
+            verify_hotel_offer,
+        )
+
+    if session_factory is not None:
+
+        async def get_booking_status(
+            context: AgentContext, args: BookingStatusArgs
+        ) -> dict[str, Any]:
+            async with session_factory() as session:
+                return await BookingStatusService().get(session, context.user_id, args.booking_id)
+
+        register(
+            "get_booking_status",
+            "Read an owned booking status and distinguish payment pending, confirmed, failed, "
+            "and reconciliation required. This tool cannot create or cancel bookings.",
+            BookingStatusArgs,
+            get_booking_status,
+        )
+
+        async def get_payment_status(
+            context: AgentContext, args: PaymentStatusArgs
+        ) -> dict[str, Any]:
+            async with session_factory() as session:
+                payment = await session.scalar(
+                    select(Payment).where(
+                        Payment.id == args.payment_id, Payment.user_id == context.user_id
+                    )
+                )
+                if payment is None:
+                    return {"found": False}
+                return {
+                    "found": True,
+                    "payment_id": payment.id,
+                    "booking_id": payment.flight_booking_id or payment.hotel_booking_id,
+                    "payment_status": payment.payment_status.value,
+                    "verification_status": payment.verification_status,
+                    "reconciliation_required": payment.reconciliation_required,
+                    "next_step": (
+                        "Wait for Razorpay verification or webhook reconciliation."
+                        if payment.reconciliation_required
+                        else "Check the authenticated payment status before taking another action."
+                    ),
+                }
+
+        register(
+            "get_payment_status",
+            "Read payment status for the authenticated user. This tool cannot create orders, "
+            "verify signatures, mark payments successful, or request refunds.",
+            PaymentStatusArgs,
+            get_payment_status,
         )
 
     if settings.weather_provider == "open_meteo":

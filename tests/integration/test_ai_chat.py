@@ -210,7 +210,8 @@ def test_agent_chat_executes_registered_tool_and_persists_tool_protocol(client) 
     assert seen[0][1] == "Oslo"
     first_request_messages = sdk.requests[0]["messages"]
     assert first_request_messages[0]["role"] == "system"
-    assert sdk.requests[0]["tools"][0]["function"]["name"] == "lookup_city"
+    registered_tool_names = {tool["function"]["name"] for tool in sdk.requests[0]["tools"]}
+    assert "lookup_city" in registered_tool_names
     assert sdk.requests[1]["messages"][-1]["role"] == "tool"
     assert sdk.requests[1]["messages"][-1]["tool_call_id"] == "call-1"
 

@@ -8,7 +8,12 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict
 
-from app.providers.errors import ProviderResponseError, ProviderTimeout, ProviderUnavailable
+from app.providers.errors import (
+    ProviderOutcomeUnknown,
+    ProviderResponseError,
+    ProviderTimeout,
+    ProviderUnavailable,
+)
 from app.providers.http import JsonProvider
 from app.providers.schemas import (
     FlightOffer,
@@ -24,7 +29,7 @@ class _DuffelResponse(BaseModel):
 
 
 class DuffelProvider(JsonProvider):
-    """Create Duffel offer requests and normalize the returned search offers."""
+    """Search Duffel offers and execute documented order operations."""
 
     def __init__(
         self,
@@ -108,6 +113,110 @@ class DuffelProvider(JsonProvider):
             ],
         )
 
+    async def get_offer(self, offer_id: str) -> FlightOffer:
+        """Fetch one current Duffel offer. GET is safe to retry through the shared client."""
+        if not self.token.startswith("duffel_test_"):
+            raise ProviderUnavailable("duffel", "Duffel test-mode credentials are required")
+        if not offer_id or len(offer_id) > 240:
+            raise ProviderResponseError("duffel", "Invalid offer reference")
+        response = await self.request_json(
+            "GET",
+            f"{self.base_url}/air/offers/{offer_id}",
+            params={"return_available_services": "true"},
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Duffel-Version": self.api_version,
+                "Accept": "application/json",
+            },
+            timeout=self.timeout_seconds,
+        )
+        parsed = self.validate(response, _DuffelResponse).data
+        if parsed.get("live_mode") is not False:
+            raise ProviderResponseError("duffel", "Duffel did not return test-mode results")
+        offer = self._offer(parsed)
+        if offer is None or offer.offer_id != offer_id:
+            raise ProviderResponseError("duffel", "Duffel returned an invalid flight offer")
+        # Kept separately because this single-offer endpoint may include add-on services.
+        offer.fare_conditions = {
+            **offer.fare_conditions,
+            "available_services": parsed.get("available_services") or [],
+        }
+        return offer
+
+    async def create_order(self, order_data: dict[str, Any]) -> dict[str, Any]:
+        """Submit one test-mode order request without automatic POST retries."""
+        if not self.token.startswith("duffel_test_"):
+            raise ProviderUnavailable("duffel", "Duffel test-mode credentials are required")
+        payload = await self.request_json(
+            "POST",
+            f"{self.base_url}/air/orders",
+            body={"data": order_data},
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Duffel-Version": self.api_version,
+                "Accept": "application/json",
+            },
+            retry_post=False,
+            timeout=self.timeout_seconds,
+        )
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(data, dict):
+            raise ProviderOutcomeUnknown("duffel", "Order response is ambiguous")
+        return data
+
+    async def get_order(self, order_id: str) -> dict[str, Any]:
+        payload = await self.request_json(
+            "GET",
+            f"{self.base_url}/air/orders/{order_id}",
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Duffel-Version": self.api_version,
+                "Accept": "application/json",
+            },
+            timeout=self.timeout_seconds,
+        )
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(data, dict):
+            raise ProviderResponseError("duffel", "Duffel returned an invalid order response")
+        return data
+
+    async def create_cancellation_quote(self, order_id: str) -> dict[str, Any]:
+        payload = await self.request_json(
+            "POST",
+            f"{self.base_url}/air/order_cancellations",
+            body={"data": {"order_id": order_id}},
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Duffel-Version": self.api_version,
+                "Accept": "application/json",
+            },
+            retry_post=False,
+            timeout=self.timeout_seconds,
+        )
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(data, dict) or not data.get("id"):
+            raise ProviderResponseError("duffel", "Duffel returned an invalid cancellation quote")
+        return data
+
+    async def confirm_cancellation(self, quote_id: str) -> dict[str, Any]:
+        payload = await self.request_json(
+            "POST",
+            f"{self.base_url}/air/order_cancellations/{quote_id}/actions/confirm",
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Duffel-Version": self.api_version,
+                "Accept": "application/json",
+            },
+            retry_post=False,
+            timeout=self.timeout_seconds,
+        )
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(data, dict):
+            raise ProviderResponseError(
+                "duffel", "Duffel returned an invalid cancellation response"
+            )
+        return data
+
     @classmethod
     def _offer(cls, raw: Any) -> FlightOffer | None:
         if not isinstance(raw, dict):
@@ -180,6 +289,7 @@ class DuffelProvider(JsonProvider):
                 else {},
                 expires_at=expiry,
                 is_expired=expiry <= datetime.now(UTC) if expiry is not None else None,
+                payment_requirements=raw.get("payment_requirements") or {},
             )
         except (KeyError, TypeError, ValueError, InvalidOperation) as exc:
             raise ProviderResponseError(

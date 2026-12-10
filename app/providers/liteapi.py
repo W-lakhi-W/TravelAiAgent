@@ -1,4 +1,4 @@
-"""LiteAPI hotel availability and rates adapter (search only)."""
+"""LiteAPI hotel availability, rates, and controlled booking operations."""
 
 import asyncio
 from datetime import UTC, datetime
@@ -9,7 +9,12 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pycountry import currencies
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from app.providers.errors import ProviderResponseError, ProviderTimeout, ProviderUnavailable
+from app.providers.errors import (
+    ProviderOutcomeUnknown,
+    ProviderResponseError,
+    ProviderTimeout,
+    ProviderUnavailable,
+)
 from app.providers.http import JsonProvider
 from app.providers.schemas import (
     HotelCancellationPolicy,
@@ -33,7 +38,7 @@ class _LiteRatesResponse(BaseModel):
 
 
 class LiteAPIProvider(JsonProvider):
-    """Search LiteAPI hotel rates using the shared async client."""
+    """Search, revalidate, and book LiteAPI rates through safe provider operations."""
 
     def __init__(
         self,
@@ -43,6 +48,7 @@ class LiteAPIProvider(JsonProvider):
         timeout_seconds: float = 30,
         max_results: int = 50,
         source_mode: str = "sandbox",
+        booking_base_url: str = "https://book.liteapi.travel/v3.0",
         **kwargs: Any,
     ) -> None:
         super().__init__("liteapi", *args, **kwargs)
@@ -51,6 +57,163 @@ class LiteAPIProvider(JsonProvider):
         self.timeout_seconds = timeout_seconds
         self.max_results = max_results
         self.source_mode = source_mode
+        self.booking_base_url = booking_base_url.rstrip("/")
+
+    async def prebook_rate(self, offer_id: str) -> dict[str, Any]:
+        """Revalidate a rate using LiteAPI's documented prebook operation.
+
+        This POST can create supplier-side prebook state. It is intentionally sent once,
+        without retries, including after transport errors with an uncertain outcome.
+        """
+        if not self.api_key:
+            raise ProviderUnavailable("liteapi", "LiteAPI key is not configured")
+        if not offer_id or len(offer_id) > 240:
+            raise ProviderResponseError("liteapi", "Invalid offer reference")
+        try:
+            async with asyncio.timeout(self.timeout_seconds):
+                payload = await self.request_json(
+                    "POST",
+                    f"{self.booking_base_url}/rates/prebook",
+                    body={"offerId": offer_id, "usePaymentSdk": False},
+                    headers={"X-API-Key": self.api_key},
+                    timeout=self.timeout_seconds,
+                    retry_post=False,
+                )
+        except TimeoutError:
+            raise ProviderTimeout(
+                "liteapi",
+                "Prebook outcome is uncertain; do not retry automatically",
+                retryable=False,
+            ) from None
+        if not isinstance(payload, dict):
+            raise ProviderResponseError("liteapi", "LiteAPI returned an invalid prebook response")
+        data = payload.get("data", payload)
+        if isinstance(data, list):
+            data = data[0] if len(data) == 1 else None
+        if not isinstance(data, dict) or not data.get("prebookId"):
+            raise ProviderResponseError("liteapi", "LiteAPI returned an invalid prebook response")
+        # Providers may use either a nested retail-rate object or a top-level total.
+        retail = data.get("offerRetailRate") or data.get("retailRate") or {}
+        if not isinstance(retail, dict):
+            retail = {}
+        amount = retail.get("amount", data.get("price", data.get("totalAmount")))
+        currency = retail.get("currency", data.get("currency"))
+        if amount is None or not currency:
+            raise ProviderResponseError("liteapi", "LiteAPI prebook response omitted its price")
+        try:
+            from decimal import Decimal, InvalidOperation
+
+            price = Decimal(str(amount))
+            if not price.is_finite() or price < 0 or len(str(currency)) != 3:
+                raise InvalidOperation
+        except (InvalidOperation, ValueError):
+            raise ProviderResponseError(
+                "liteapi", "LiteAPI returned an invalid prebook price"
+            ) from None
+        return {
+            "prebook_id": str(data["prebookId"]),
+            "price": price,
+            "currency": str(currency).upper(),
+            "expires_at": data.get("expiresAt") or data.get("expires_at"),
+            "conditions": data.get("cancellationPolicies") or data.get("cancellation_policy"),
+            "refundable": data.get("refundable"),
+            "payment_types": data.get("paymentTypes") or [],
+            "sandbox": data.get("sandbox"),
+            "raw": data,
+        }
+
+    async def book_rate(
+        self,
+        *,
+        prebook_id: str,
+        client_reference: str,
+        holder: dict[str, str],
+        guests: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Create one hotel booking; only sandbox callers may use account-card simulation."""
+        if not self.api_key:
+            raise ProviderUnavailable("liteapi", "LiteAPI key is not configured")
+        if self.source_mode != "sandbox":
+            raise ProviderUnavailable("liteapi", "Hotel booking is disabled outside sandbox mode")
+        normalized_guests = [
+            {
+                "occupancyNumber": guest["occupancy_number"],
+                "firstName": guest["first_name"],
+                "lastName": guest["last_name"],
+                "email": guest["email"],
+                **({"phone": guest["phone"]} if guest.get("phone") else {}),
+            }
+            for guest in guests
+        ]
+        payload = await self.request_json(
+            "POST",
+            f"{self.booking_base_url}/rates/book",
+            body={
+                "prebookId": prebook_id,
+                "clientReference": client_reference,
+                "holder": holder,
+                "guests": normalized_guests,
+                "payment": {"method": "ACC_CREDIT_CARD"},
+            },
+            headers={"X-API-Key": self.api_key},
+            retry_post=False,
+            timeout=self.timeout_seconds,
+        )
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(data, dict) or not data.get("bookingId"):
+            raise ProviderOutcomeUnknown("liteapi", "Booking response is ambiguous")
+        return data
+
+    async def get_booking(self, booking_id: str) -> dict[str, Any]:
+        if not self.api_key:
+            raise ProviderUnavailable("liteapi", "LiteAPI key is not configured")
+        payload = await self.request_json(
+            "GET",
+            f"{self.booking_base_url}/bookings/{booking_id}",
+            headers={"X-API-Key": self.api_key},
+            timeout=self.timeout_seconds,
+        )
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(data, dict):
+            raise ProviderResponseError("liteapi", "LiteAPI returned an invalid booking response")
+        return data
+
+    async def find_booking_by_client_reference(self, client_reference: str) -> list[dict[str, Any]]:
+        """Reconcile a lost book response using LiteAPI's documented reference lookup."""
+        if not self.api_key:
+            raise ProviderUnavailable("liteapi", "LiteAPI key is not configured")
+        payload = await self.request_json(
+            "GET",
+            f"{self.booking_base_url}/bookings",
+            params={"clientReference": client_reference},
+            headers={"X-API-Key": self.api_key},
+            timeout=self.timeout_seconds,
+        )
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(data, list) or any(not isinstance(item, dict) for item in data):
+            raise ProviderResponseError("liteapi", "LiteAPI returned an invalid booking lookup")
+        return data
+
+    async def cancel_booking(self, booking_id: str) -> dict[str, Any]:
+        if not self.api_key:
+            raise ProviderUnavailable("liteapi", "LiteAPI key is not configured")
+        payload = await self.request_json(
+            "PUT",
+            f"{self.booking_base_url}/bookings/{booking_id}",
+            headers={"X-API-Key": self.api_key},
+            retry_post=False,
+            timeout=self.timeout_seconds,
+        )
+        if payload is None:
+            raise ProviderOutcomeUnknown(
+                "liteapi", "Cancellation response had no status; reconcile before retrying"
+            )
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(data, dict):
+            raise ProviderResponseError(
+                "liteapi", "LiteAPI returned an invalid cancellation response"
+            )
+        return data
 
     async def search_hotels(self, request: Any) -> HotelSearchResult:
         """Retrieve current hotel offers; the request does not reserve inventory."""

@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime
 from typing import Any, Literal
+from uuid import uuid4
 
 from app.providers.errors import ProviderUnavailable
 from app.providers.schemas import (
@@ -131,3 +132,32 @@ class MockFlightPriceProvider:
             offers=[],
             warnings=["Mock mode is offline and does not generate flight offers."],
         )
+
+
+class MockPaymentProvider:
+    """A deterministic-shape payment mock that never reports a paid transaction."""
+
+    async def create_order(
+        self, *, amount: int, currency: str, receipt: str, notes: dict[str, str]
+    ) -> dict[str, Any]:
+        return {
+            "id": f"order_mock_{uuid4().hex}",
+            "amount": amount,
+            "currency": currency,
+            "receipt": receipt,
+            "status": "created",
+            "notes": notes,
+        }
+
+    async def fetch_payment(self, payment_id: str) -> dict[str, Any]:
+        raise ProviderUnavailable("mock", "Mock mode does not invent a payment result")
+
+    async def fetch_order_payments(self, order_id: str) -> list[dict[str, Any]]:
+        raise ProviderUnavailable("mock", "Mock mode does not invent payment attempts")
+
+    async def fetch_refund(self, refund_id: str) -> dict[str, Any]:
+        raise ProviderUnavailable("mock", "Mock mode does not invent refund results")
+
+    async def create_refund(self, *, payment_id: str, amount: int, receipt: str) -> dict[str, Any]:
+        raise ProviderUnavailable("mock", "Mock mode does not issue payment refunds")
+

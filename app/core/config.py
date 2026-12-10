@@ -59,6 +59,14 @@ class Settings(BaseSettings):
     liteapi_timeout_seconds: float = Field(default=30, gt=0, le=120)
     liteapi_max_results: int = Field(default=50, ge=1, le=5000)
     liteapi_source_mode: Literal["sandbox", "live"] = "sandbox"
+    liteapi_sandbox_booking_enabled: bool = False
+    payment_provider: Literal["mock", "razorpay"] = "mock"
+    razorpay_key_id: SecretStr | None = None
+    razorpay_key_secret: SecretStr | None = None
+    razorpay_webhook_secret: SecretStr | None = None
+    razorpay_base_url: str = "https://api.razorpay.com/v1"
+    razorpay_currency: str = Field(default="INR", pattern=r"^[A-Za-z]{3}$")
+    razorpay_test_mode: bool = True
     duffel_api_token: SecretStr | None = None
     duffel_base_url: str = "https://api.duffel.com"
     duffel_api_version: Literal["v2"] = "v2"
@@ -124,6 +132,23 @@ class Settings(BaseSettings):
             return None
         return value
 
+    @field_validator(
+        "razorpay_key_id", "razorpay_key_secret", "razorpay_webhook_secret", mode="before"
+    )
+    @classmethod
+    def normalize_razorpay_secrets(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("razorpay_base_url")
+    @classmethod
+    def validate_razorpay_base_url(cls, value: str) -> str:
+        value = value.strip().rstrip("/")
+        if not value.startswith("https://"):
+            raise ValueError("RAZORPAY_BASE_URL must use HTTPS")
+        return value
+
     @field_validator("liteapi_base_url")
     @classmethod
     def validate_liteapi_base_url(cls, value: str) -> str:
@@ -143,6 +168,8 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def validate_production_security(self) -> "Settings":
         if self.environment == "production":
+            if self.liteapi_sandbox_booking_enabled:
+                raise ValueError("LITEAPI_SANDBOX_BOOKING_ENABLED must be false in production")
             secret = self.secret_key.get_secret_value()
             if secret == "development-only-change-me" or secret.startswith("replace-with-"):
                 raise ValueError("SECRET_KEY must be set to a secure value in production")
@@ -168,6 +195,12 @@ class Settings(BaseSettings):
                 raise ValueError("USE_MOCK_PROVIDERS must be false in production")
             if self.provider_use_case == "development":
                 raise ValueError("PROVIDER_USE_CASE must be explicit in production")
+        if self.payment_provider == "razorpay":
+            key_id = self.razorpay_key_id.get_secret_value() if self.razorpay_key_id else ""
+            if self.razorpay_test_mode and key_id and not key_id.startswith("rzp_test_"):
+                raise ValueError("Test mode requires a Razorpay test key ID")
+            if not self.razorpay_test_mode and key_id and not key_id.startswith("rzp_live_"):
+                raise ValueError("Live mode requires an explicitly configured Razorpay live key ID")
         return self
 
     @property

@@ -22,6 +22,7 @@ from app.providers.contracts import (
     LlmPort,
     MapFeaturesPort,
     OpenMeteoPort,
+    PaymentProvider,
     PoiPort,
     ReverseGeocodingPort,
     RoutingPort,
@@ -31,7 +32,7 @@ from app.providers.duffel import DuffelProvider
 from app.providers.errors import ProviderConfigurationError
 from app.providers.groq import GroqProvider
 from app.providers.liteapi import LiteApiSandboxProvider
-from app.providers.mocks import MockFlightPriceProvider, MockProviders
+from app.providers.mocks import MockFlightPriceProvider, MockPaymentProvider, MockProviders
 from app.providers.nager_date import NagerDateProvider
 from app.providers.nominatim import NominatimProvider
 from app.providers.open_meteo import OpenMeteoProvider
@@ -39,6 +40,7 @@ from app.providers.open_trip_map import OpenTripMapProvider
 from app.providers.opensky import OpenSkyProvider
 from app.providers.openstreetmap import OpenStreetMapProvider
 from app.providers.osrm import OSRMProvider
+from app.providers.razorpay import RazorpayProvider
 from app.providers.rest_countries import RestCountriesProvider
 from app.providers.serpapi import SerpApiFlightsProvider
 
@@ -64,6 +66,7 @@ class ProviderRegistry:
     geocoding: GeocodingProvider
     attractions: AttractionsProvider
     holidays: HolidaysProvider
+    payments: PaymentProvider
 
 
 def _secret(value: Any) -> str | None:
@@ -103,6 +106,19 @@ def build_provider_registry(
             raise ProviderConfigurationError("duffel", "DUFFEL_API_TOKEN must be a test-mode token")
     if settings.hotel_provider == "liteapi":
         require_secret(settings.liteapi_api_key, "LITEAPI_API_KEY", "liteapi")
+    if settings.payment_provider == "razorpay":
+        payment_key_id = require_secret(settings.razorpay_key_id, "RAZORPAY_KEY_ID", "razorpay")
+        payment_key_secret = require_secret(
+            settings.razorpay_key_secret, "RAZORPAY_KEY_SECRET", "razorpay"
+        )
+        payment_webhook_secret = require_secret(
+            settings.razorpay_webhook_secret, "RAZORPAY_WEBHOOK_SECRET", "razorpay"
+        )
+        expected_prefix = "rzp_test_" if settings.razorpay_test_mode else "rzp_live_"
+        if not payment_key_id.startswith(expected_prefix):
+            raise ProviderConfigurationError(
+                "razorpay", "Razorpay key ID does not match the configured payment mode"
+            )
     if settings.weather_provider == "open_meteo":
         has_licensed_endpoint = bool(settings.open_meteo_api_key) and (
             "customer-api.open-meteo.com" in settings.open_meteo_base_url
@@ -222,6 +238,22 @@ def build_provider_registry(
         if settings.holidays_provider == "nager_date"
         else mocks
     )
+    payment_provider = (
+        RazorpayProvider(
+            client,
+            base_url=settings.razorpay_base_url,
+            key_id=payment_key_id,
+            key_secret=payment_key_secret,
+            webhook_secret=payment_webhook_secret,
+            test_mode=settings.razorpay_test_mode,
+            timeout_seconds=settings.provider_timeout_seconds,
+            retries=0,
+            cache=None,
+            limiter=limiter,
+        )
+        if settings.payment_provider == "razorpay"
+        else MockPaymentProvider()
+    )
 
     if not global_live:
         return ProviderRegistry(
@@ -242,6 +274,7 @@ def build_provider_registry(
             geocoding=domain_geocoding,
             attractions=domain_attractions,
             holidays=holiday_provider,
+            payments=payment_provider,
         )
 
     return ProviderRegistry(
@@ -293,4 +326,5 @@ def build_provider_registry(
         geocoding=domain_geocoding,
         attractions=domain_attractions,
         holidays=holiday_provider,
+        payments=payment_provider,
     )

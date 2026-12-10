@@ -73,7 +73,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     limiter=provider_limiter,
                     groq_client=groq_client,
                 )
-                register_travel_tools(app.state.agent_tool_registry, app.state.providers, config)
+                register_travel_tools(
+                    app.state.agent_tool_registry,
+                    app.state.providers,
+                    config,
+                    app_database.session_factory,
+                )
                 app.state.auth_limiter = provider_limiter
                 yield
         finally:
@@ -97,7 +102,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_origins=config.cors_origins,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
+        allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "X-Request-ID"],
     )
     app.state.database = app_database
     app.state.settings = config
