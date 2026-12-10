@@ -1,0 +1,119 @@
+"""Validated application configuration loaded from environment variables."""
+
+import secrets
+from functools import lru_cache
+from typing import Literal
+
+from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Runtime settings; external provider credentials are optional."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env", env_file_encoding="utf-8", env_ignore_empty=True, extra="ignore"
+    )
+
+    app_name: str = "Travel AI Agent"
+    environment: Literal["development", "testing", "production"] = "development"
+    debug: bool = False
+    api_version: str = "v1"
+    secret_key: SecretStr = SecretStr("development-only-change-me")
+    database_url: str = "postgresql+asyncpg://travel:travel@localhost:5432/travel"
+    test_database_url: str = (
+        "postgresql+asyncpg://travel_test:travel_test@localhost:5433/travel_test"
+    )
+    jwt_secret_key: SecretStr = Field(default_factory=lambda: SecretStr(secrets.token_urlsafe(48)))
+    jwt_algorithm: Literal["HS256", "HS384", "HS512"] = "HS256"
+    access_token_expire_minutes: int = Field(default=15, ge=1, le=60)
+    refresh_token_expire_days: int = Field(default=7, ge=1, le=30)
+    auth_rate_limit_per_minute: int = Field(default=10, ge=1, le=1000)
+    redis_url: str = "redis://localhost:6379/0"
+    groq_api_key: SecretStr | None = None
+    groq_model: str = Field(default="openai/gpt-oss-120b", min_length=1, max_length=120)
+    groq_timeout_seconds: float = Field(default=30, gt=0, le=120)
+    groq_max_retries: int = Field(default=2, ge=0, le=5)
+    open_meteo_api_key: SecretStr | None = None
+    serpapi_api_key: SecretStr | None = None
+    opentripmap_api_key: SecretStr | None = None
+    restcountries_api_key: SecretStr | None = None
+    opensky_client_id: SecretStr | None = None
+    opensky_client_secret: SecretStr | None = None
+    liteapi_api_key: SecretStr | None = None
+    nominatim_contact: str | None = None
+    use_mock_providers: bool = True
+    provider_use_case: Literal["development", "non_commercial", "commercial"] = "development"
+    provider_timeout_seconds: float = Field(default=10, gt=0, le=120)
+    provider_max_retries: int = Field(default=2, ge=0, le=5)
+    provider_cache_ttl_seconds: int = Field(default=900, ge=0, le=86400)
+    provider_use_redis_cache: bool = False
+    nominatim_base_url: str = "https://nominatim.openstreetmap.org"
+    overpass_base_url: str = "https://overpass-api.de/api/interpreter"
+    open_meteo_base_url: str = "https://api.open-meteo.com"
+    open_meteo_geocoding_base_url: str = "https://geocoding-api.open-meteo.com"
+    opentripmap_base_url: str = "https://api.opentripmap.com/0.1"
+    osrm_base_url: str = "https://router.project-osrm.org"
+    opensky_base_url: str = "https://opensky-network.org/api"
+    restcountries_base_url: str = "https://api.restcountries.com/countries/v5"
+    nager_date_base_url: str = "https://date.nager.at/api/v4"
+    groq_base_url: str = "https://api.groq.com/openai/v1"
+    serpapi_base_url: str = "https://serpapi.com/search.json"
+    liteapi_base_url: str = "https://api.liteapi.travel/v3.0"
+    cors_origins: list[str] = Field(default_factory=list)
+    docs_enabled: bool | None = None
+    db_pool_size: int = Field(default=5, ge=1, le=100)
+    db_max_overflow: int = Field(default=10, ge=0, le=100)
+    db_pool_timeout: int = Field(default=30, ge=1, le=300)
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+
+    @field_validator("groq_model")
+    @classmethod
+    def validate_groq_model(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("GROQ_MODEL must not be empty")
+        return value
+
+    @model_validator(mode="after")
+    def validate_production_security(self) -> "Settings":
+        if self.environment == "production":
+            secret = self.secret_key.get_secret_value()
+            if secret == "development-only-change-me" or secret.startswith("replace-with-"):
+                raise ValueError("SECRET_KEY must be set to a secure value in production")
+            if len(secret) < 32:
+                raise ValueError("SECRET_KEY must contain at least 32 characters in production")
+            jwt_secret = self.jwt_secret_key.get_secret_value()
+            if (
+                "jwt_secret_key" not in self.model_fields_set
+                or len(jwt_secret) < 32
+                or len(set(jwt_secret)) < 12
+            ):
+                raise ValueError(
+                    "JWT_SECRET_KEY must be explicitly set to a strong secret "
+                    "of at least 32 characters"
+                )
+            if jwt_secret.startswith("replace-with-"):
+                raise ValueError("JWT_SECRET_KEY must not use a placeholder value")
+            if self.debug:
+                raise ValueError("DEBUG must be false in production")
+            if self.database_url == "postgresql+asyncpg://travel:travel@localhost:5432/travel":
+                raise ValueError("DATABASE_URL must be set to a production database in production")
+            if self.use_mock_providers:
+                raise ValueError("USE_MOCK_PROVIDERS must be false in production")
+            if self.provider_use_case == "development":
+                raise ValueError("PROVIDER_USE_CASE must be explicit in production")
+        return self
+
+    @property
+    def show_docs(self) -> bool:
+        """Return whether interactive API documentation should be exposed."""
+        return (
+            self.docs_enabled if self.docs_enabled is not None else self.environment != "production"
+        )
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """Return cached application settings."""
+    return Settings()

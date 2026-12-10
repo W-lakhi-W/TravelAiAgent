@@ -1,0 +1,112 @@
+"""FastAPI application factory and HTTP entry point."""
+
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+import httpx
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from groq import AsyncGroq
+from redis.asyncio import Redis
+
+from app.api.v1.ai import router as ai_router
+from app.api.v1.router import router as v1_router
+from app.auth.router import router as auth_router
+from app.core.config import Settings, get_settings
+from app.core.exceptions import register_exception_handlers
+from app.core.logging import configure_logging
+from app.db.database import Database, default_database
+from app.providers.cache import LocalRequestLimiter, MemoryCache, RedisCache, RedisRequestLimiter
+from app.providers.registry import build_provider_registry
+
+logger = logging.getLogger(__name__)
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    """Create a configured FastAPI application."""
+    config = settings or get_settings()
+    app_database = default_database if config is get_settings() else Database(config)
+    configure_logging(config.log_level)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        logger.info("Application startup")
+        redis_client: Redis | None = None
+        groq_client: AsyncGroq | None = None
+        try:
+            provider_cache = MemoryCache()
+            provider_limiter = LocalRequestLimiter()
+            if config.provider_use_redis_cache:
+                redis_client = Redis.from_url(config.redis_url, decode_responses=True)
+                provider_cache = RedisCache(redis_client)
+                provider_limiter = RedisRequestLimiter(redis_client)
+            groq_key = (
+                config.groq_api_key.get_secret_value().strip()
+                if config.groq_api_key is not None
+                else None
+            )
+            if not config.use_mock_providers and groq_key:
+                groq_client = AsyncGroq(
+                    api_key=groq_key,
+                    timeout=config.groq_timeout_seconds,
+                    max_retries=config.groq_max_retries,
+                )
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(config.provider_timeout_seconds),
+                limits=httpx.Limits(max_connections=50, max_keepalive_connections=20),
+                follow_redirects=False,
+            ) as provider_http_client:
+                app.state.providers = build_provider_registry(
+                    config,
+                    provider_http_client,
+                    cache=provider_cache,
+                    limiter=provider_limiter,
+                    groq_client=groq_client,
+                )
+                app.state.auth_limiter = provider_limiter
+                yield
+        finally:
+            if groq_client is not None:
+                await groq_client.close()
+            if redis_client is not None:
+                await redis_client.aclose()
+            await app_database.dispose()
+            logger.info("Application shutdown")
+
+    app = FastAPI(
+        title=config.app_name,
+        debug=config.debug,
+        docs_url="/docs" if config.show_docs else None,
+        redoc_url="/redoc" if config.show_docs else None,
+        openapi_url="/openapi.json" if config.show_docs else None,
+        lifespan=lifespan,
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=config.cors_origins,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
+    )
+    app.state.database = app_database
+    app.state.settings = config
+    register_exception_handlers(app)
+
+    @app.get("/", tags=["system"])
+    async def root() -> dict[str, str]:
+        """Return basic service information."""
+        return {"app": config.app_name, "status": "ok", "version": config.api_version}
+
+    @app.get("/health", tags=["system"])
+    async def health() -> dict[str, str]:
+        """Report process health without revealing infrastructure details."""
+        return {"status": "ok"}
+
+    app.include_router(v1_router, prefix=f"/api/{config.api_version}")
+    app.include_router(auth_router, prefix=f"/api/{config.api_version}")
+    app.include_router(ai_router, prefix=f"/api/{config.api_version}")
+    return app
+
+
+app = create_app()
