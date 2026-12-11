@@ -181,11 +181,15 @@ Live provider terms, quotas, attribution rules, and availability can change. Rev
 
 ## AI agent tool calling
 
-`POST /api/v1/ai/agent/chat` is the authenticated Phase 5 agent endpoint. It shares the Phase 4 conversation and message tables, checks conversation ownership, and persists user, assistant, assistant tool-call, and tool-result messages. System instructions are supplied by server configuration and are never loaded from conversation history.
+`POST /api/v1/ai/agent/chat` is the authenticated agent endpoint. It checks conversation ownership before using the conversation ID as a LangGraph thread ID, reads bounded history from the application conversation tables, and persists only the user message and final assistant response. Internal tool messages remain in LangGraph checkpoints and are not stored as ordinary visible chat messages. System instructions come from server configuration.
 
-The agent sends only tools registered in `app.state.agent_tool_registry` to Groq. `ToolRegistry` validates unique tool names and JSON arguments models; `ToolExecutor` validates input, applies a timeout and output limit, and returns sanitized error results. `AgentOrchestrator` runs a bounded tool loop. No travel, booking, or payment tools are registered by default.
+The agent sends only tools registered in `app.state.agent_tool_registry` to Groq through LangGraph. `ToolRegistry` validates unique tool names and JSON argument models; the existing `ToolExecutor` validates input, applies a timeout and output limit, and returns sanitized error results. LangGraph owns the bounded reasoning/tool routing loop. Flight booking, hotel booking, payment capture, cancellation, and modification are not exposed as agent tools; those operations remain behind their existing authenticated service workflows and explicit confirmation boundaries.
 
-Register a tool from trusted application startup code with a Pydantic arguments model configured with `extra="forbid"`, and an async handler taking `(AgentContext, arguments)`. The authenticated `user_id` comes only from `AgentContext`; do not place ownership identity in model arguments. Tests should register fake handlers and mock Groq responses.
+The async PostgreSQL checkpointer uses the same `DATABASE_URL` as the application (converted to a psycopg connection URL) and a separate bounded psycopg pool. On startup, `AsyncPostgresSaver.setup()` safely creates or checks its own checkpoint tables; no Alembic migration is needed for those package-managed tables. Checkpoint deserialization uses LangGraph's safe message allowlist. The explicit `testing` environment uses an in-memory saver so unit and API tests do not need an extra live checkpoint service; production and development use PostgreSQL. Checkpoints contain bounded recent conversation content and tool results, but no API credentials. `ChatGroq` reads its model, API key, timeout, and retry settings from the existing Groq configuration. LangSmith is not required.
+
+Clients may send `Idempotency-Key` to `/api/v1/ai/agent/chat`. A completed turn is replayed for a matching key and request; reusing a key for different request content returns `409`.
+
+Register a tool from trusted application startup code with a Pydantic arguments model configured with `extra="forbid"`, and an async handler taking `(AgentContext, arguments)`. The authenticated `user_id` comes only from `AgentContext`; do not place ownership identity in model arguments. Tests should register fake handlers and use a scripted LangChain chat model.
 
 Example request:
 
@@ -199,7 +203,7 @@ Content-Type: application/json
 {"message":"Plan a weekend in Kyoto"}
 ```
 
-The response includes `conversation_id`, `response`, a `tool_calls` execution summary, and `execution_metadata` (iteration and call counts). Configure `AGENT_MAX_ITERATIONS`, `AGENT_ENABLE_TOOL_CALLING`, `AGENT_TOOL_TIMEOUT_SECONDS`, and `AGENT_SYSTEM_PROMPT` in the environment. The current registry is intentionally empty, so the agent can answer conversationally but cannot verify live travel availability or prices.
+The response includes `conversation_id`, `response`, `execution_status` (`completed`, `awaiting_approval`, or `failed`), `execution_id`, a `tool_calls` execution summary, and `execution_metadata` (iteration and call counts). `awaiting_approval` is reserved for an interrupted approval workflow; the current graph only has read-only tools and cannot enter that state. Booking, payment, cancellation, and modification remain on their existing authenticated endpoints and are not agent actions. Configure `AGENT_MAX_ITERATIONS`, `AGENT_ENABLE_TOOL_CALLING`, `AGENT_TOOL_TIMEOUT_SECONDS`, and `AGENT_SYSTEM_PROMPT` in the environment. The current registry is intentionally empty by default, so the agent can answer conversationally but cannot verify live travel availability or prices.
 
 ## Phase 6 provider architecture
 
@@ -406,3 +410,20 @@ Webhook handling validates `X-Razorpay-Signature` against the exact raw request 
 **Customer checkout is currently blocked intentionally.** Duffel creates an unpaid hold and this application has no Duffel payment/capture operation. LiteAPI currently uses its sandbox `ACC_CREDIT_CARD` simulation and cannot consume a Razorpay transaction. Therefore neither Phase 11 supplier has an end-to-end customer-charge and supplier-settlement sequence. `POST /payments/orders` returns `409 supplier_payment_coordination_unavailable` before creating a Razorpay order unless a future trusted supplier integration explicitly marks the booking payable. This phase implements gateway primitives, verification, webhook processing, refunds, and reconciliation, but does not claim that travelers can currently pay for these bookings. Live gateway transactions and supplier settlement remain unverified and disabled by the active booking workflows.
 
 Razorpay references: [Create an Order](https://razorpay.com/docs/api/orders/create/), [payment signature verification](https://razorpay.com/docs/payments/payment-gateway/web-integration/standard/integration-steps/), [webhooks and event deduplication](https://razorpay.com/docs/webhooks/), and [refunds](https://razorpay.com/docs/api/refunds/).
+
+### Phase 14: conversation memory and context controls
+
+The agent uses three separate memory layers. Recent, visible user and assistant messages stay in the existing `messages` table; LangGraph checkpoints retain only execution state. Older conversation context is kept in one versioned `conversation_summaries` row per owned conversation. Reusable preferences are read from the existing `travel_preferences` row where fields already exist, and from `user_memories` for additional travel preferences. `memory_candidates` stores suggestions that remain pending until the user approves them. There is no vector database.
+
+Memory extraction is a post-turn Groq structured-output step. It only considers the user's current message, requires explicit stable-preference language and evidence found in that message, screens sensitive content, deduplicates candidates, and never approves a candidate. A user's approval is required before retrieval. Existing preference fields are updated in `travel_preferences` rather than duplicated in `user_memories`. Summaries update incrementally after the configured history threshold; original messages remain in PostgreSQL if summarization fails.
+
+Context retrieval checks conversation and user ownership, includes only category-relevant approved preferences, filters expired memories, and limits complete recent messages, summary, preferences, and active trips to a configurable approximate token budget. Retrieved content is supplied as explicitly untrusted reference data; it cannot change authorization or approve bookings or payments. Memory features can be disabled globally through environment settings and individually by each account.
+
+Authenticated endpoints:
+
+- `GET /api/v1/memory` and `GET /api/v1/memory/candidates`
+- `GET /api/v1/memory/settings` and `PATCH /api/v1/memory/settings`
+- `POST /api/v1/memory/candidates/{candidate_id}/approve` or `/reject`
+- `PATCH /api/v1/memory/{memory_id}` and `DELETE /api/v1/memory/{memory_id}`
+
+Configuration is in `.env.example`: `CONVERSATION_MEMORY_ENABLED`, `LONG_TERM_MEMORY_ENABLED`, `CONVERSATION_SUMMARIZATION_ENABLED`, `MEMORY_EXTRACTION_ENABLED`, `MEMORY_RECENT_MESSAGE_LIMIT`, `MEMORY_MAX_RETRIEVED_ITEMS`, `MEMORY_CONTEXT_TOKEN_BUDGET`, `MEMORY_RESPONSE_TOKEN_RESERVE`, and `MEMORY_SUMMARIZATION_THRESHOLD`. Context token counting uses a conservative configurable character estimate because tokenization varies by Groq model; it does not truncate messages mid-content. Memory work is skipped when Groq-backed structured output is not configured. Run `alembic upgrade head`, `pytest`, and `ruff check app tests alembic` to validate the service.

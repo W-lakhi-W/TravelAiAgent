@@ -222,7 +222,10 @@ class TravelPreference(TimestampMixin, Base):
 
 class Conversation(TimestampMixin, Base):
     __tablename__ = "conversations"
-    __table_args__ = (Index("ix_conversations_user_updated", "user_id", "updated_at"),)
+    __table_args__ = (
+        Index("ix_conversations_user_updated", "user_id", "updated_at"),
+        UniqueConstraint("user_id", "id", name="uq_conversations_user_id_id"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     user_id: Mapped[uuid.UUID] = mapped_column(
@@ -267,6 +270,138 @@ class Message(Base):
         return _clean_metadata(value)
 
 
+class ConversationSummary(TimestampMixin, Base):
+    __tablename__ = "conversation_summaries"
+    __table_args__ = (
+        UniqueConstraint("conversation_id", name="uq_conversation_summaries_conversation"),
+        CheckConstraint("version > 0", name="ck_conversation_summaries_version"),
+        ForeignKeyConstraint(
+            ["user_id", "conversation_id"],
+            ["conversations.user_id", "conversations.id"],
+            ondelete="CASCADE",
+            name="fk_conversation_summaries_owner_conversation",
+        ),
+        Index("ix_conversation_summaries_user_updated", "user_id", "updated_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    conversation_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    summary: Mapped[str] = mapped_column(Text, nullable=False)
+    summarized_message_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("messages.id", ondelete="SET NULL")
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+
+
+class MemoryCandidate(TimestampMixin, Base):
+    __tablename__ = "memory_candidates"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'approved', 'rejected', 'revoked')",
+            name="ck_memory_candidates_status",
+        ),
+        CheckConstraint("length(trim(memory_key)) > 0", name="ck_memory_candidates_key"),
+        Index(
+            "uq_memory_candidates_pending_key",
+            "user_id",
+            "memory_key",
+            unique=True,
+            postgresql_where=text("status = 'pending'"),
+        ),
+        UniqueConstraint("user_id", "id", name="uq_memory_candidates_user_id_id"),
+        ForeignKeyConstraint(
+            ["user_id", "conversation_id"],
+            ["conversations.user_id", "conversations.id"],
+            ondelete="CASCADE",
+            name="fk_memory_candidates_owner_conversation",
+        ),
+        Index("ix_memory_candidates_user_status", "user_id", "status", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    conversation_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False
+    )
+    memory_type: Mapped[str] = mapped_column(String(40), nullable=False)
+    memory_key: Mapped[str] = mapped_column(String(80), nullable=False)
+    proposed_value: Mapped[str] = mapped_column(String(1000), nullable=False)
+    evidence: Mapped[str] = mapped_column(String(1500), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="pending",
+        server_default="pending",
+    )
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class UserMemory(TimestampMixin, Base):
+    __tablename__ = "user_memories"
+    __table_args__ = (
+        CheckConstraint("status IN ('active', 'revoked')", name="ck_user_memories_status"),
+        CheckConstraint("length(trim(memory_key)) > 0", name="ck_user_memories_key"),
+        Index(
+            "uq_user_memories_active_key",
+            "user_id",
+            "memory_key",
+            unique=True,
+            postgresql_where=text("status = 'active'"),
+        ),
+        Index("ix_user_memories_user_expiry", "user_id", "expires_at"),
+        ForeignKeyConstraint(
+            ["user_id", "source_candidate_id"],
+            ["memory_candidates.user_id", "memory_candidates.id"],
+            ondelete="CASCADE",
+            name="fk_user_memories_owner_candidate",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    memory_type: Mapped[str] = mapped_column(String(40), nullable=False)
+    memory_key: Mapped[str] = mapped_column(String(80), nullable=False)
+    memory_value: Mapped[str] = mapped_column(String(1000), nullable=False)
+    source_conversation_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("conversations.id", ondelete="SET NULL")
+    )
+    source_candidate_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), unique=True)
+    status: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="active",
+        server_default="active",
+    )
+    approved_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class MemorySettings(Base):
+    __tablename__ = "memory_settings"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    long_term_memory_enabled: Mapped[bool] = mapped_column(nullable=False, default=True)
+    conversation_summarization_enabled: Mapped[bool] = mapped_column(nullable=False, default=True)
+    memory_extraction_enabled: Mapped[bool] = mapped_column(nullable=False, default=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
 class Trip(TimestampMixin, Base):
     __tablename__ = "trips"
     __table_args__ = (
@@ -300,6 +435,15 @@ class Trip(TimestampMixin, Base):
         String(3), nullable=False, default="USD", server_default="USD"
     )
     estimated_budget: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
+    planning_data: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
+    budget_summary: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
+    source_metadata: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
     status: Mapped[TripStatus] = mapped_column(
         _enum(TripStatus, "trip_status"),
         nullable=False,
@@ -322,7 +466,9 @@ class Trip(TimestampMixin, Base):
 class Itinerary(TimestampMixin, Base):
     __tablename__ = "itineraries"
     __table_args__ = (
-        UniqueConstraint("trip_id", "day_number", name="uq_itineraries_trip_day"),
+        UniqueConstraint(
+            "trip_id", "day_number", "version", name="uq_itineraries_trip_day_version"
+        ),
         CheckConstraint("day_number > 0", name="ck_itineraries_day_positive"),
         CheckConstraint(
             "estimated_cost IS NULL OR estimated_cost >= 0", name="ck_itineraries_cost"
@@ -335,10 +481,14 @@ class Itinerary(TimestampMixin, Base):
         Uuid(as_uuid=True), ForeignKey("trips.id", ondelete="RESTRICT"), nullable=False
     )
     day_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
     date: Mapped[date] = mapped_column(Date, nullable=False)
     title: Mapped[str] = mapped_column(String(200), nullable=False)
     description: Mapped[str | None] = mapped_column(Text)
     activities: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+    )
+    considerations: Mapped[list[str]] = mapped_column(
         JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
     )
     estimated_cost: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))

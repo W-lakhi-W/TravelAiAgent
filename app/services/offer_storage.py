@@ -12,7 +12,12 @@ from app.services.provider_search import FlightSearchInput, HotelSearchInput
 
 
 async def store_flight_search(
-    session: AsyncSession, user_id: UUID, request: FlightSearchInput, result: FlightSearchResult
+    session: AsyncSession,
+    user_id: UUID,
+    request: FlightSearchInput,
+    result: FlightSearchResult,
+    *,
+    trip_id: UUID | None = None,
 ) -> FlightSearchResult:
     """Persist flight source IDs/prices and annotate response with opaque owned IDs."""
     if not isinstance(result, FlightSearchResult) or result.provider != "duffel":
@@ -25,6 +30,7 @@ async def store_flight_search(
             continue
         row = StoredFlightOffer(
             user_id=user_id,
+            trip_id=trip_id,
             provider=offer.provider,
             provider_offer_id=offer.offer_id,
             origin=first.departure_airport_code or request.origin,
@@ -49,7 +55,12 @@ async def store_flight_search(
 
 
 async def store_hotel_search(
-    session: AsyncSession, user_id: UUID, request: HotelSearchInput, result: HotelSearchResult
+    session: AsyncSession,
+    user_id: UUID,
+    request: HotelSearchInput,
+    result: HotelSearchResult,
+    *,
+    trip_id: UUID | None = None,
 ) -> HotelSearchResult:
     """Persist each individually selectable LiteAPI rate and its search context."""
     if not isinstance(result, HotelSearchResult) or result.provider != "liteapi":
@@ -60,6 +71,7 @@ async def store_hotel_search(
                 continue
             row = StoredHotelOffer(
                 user_id=user_id,
+                trip_id=trip_id,
                 provider="liteapi",
                 provider_offer_id=rate.offer_id,
                 hotel_name=hotel.hotel_name or hotel.hotel_id,

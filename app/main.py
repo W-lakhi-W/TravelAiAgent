@@ -1,6 +1,8 @@
 """FastAPI application factory and HTTP entry point."""
 
+import asyncio
 import logging
+import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -8,8 +10,15 @@ import httpx
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from groq import AsyncGroq
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+from psycopg_pool import AsyncConnectionPool
 from redis.asyncio import Redis
+from sqlalchemy.engine import make_url
 
+from app.agent.graph import build_agent_graph
+from app.agent.itinerary_tools import register_itinerary_tools
 from app.agent.registry import ToolRegistry
 from app.agent.travel_tools import register_travel_tools
 from app.api.v1.ai import router as ai_router
@@ -21,8 +30,13 @@ from app.core.logging import configure_logging
 from app.db.database import Database, default_database
 from app.providers.cache import LocalRequestLimiter, MemoryCache, RedisCache, RedisRequestLimiter
 from app.providers.registry import build_provider_registry
+from app.services.itinerary_planner import ItineraryPlanningService, ItineraryWorkflow
 
 logger = logging.getLogger(__name__)
+
+# psycopg's async protocol requires a selector loop on Windows (including Python 3.14).
+if sys.platform == "win32" and hasattr(asyncio, "WindowsSelectorEventLoopPolicy"):
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -36,7 +50,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         logger.info("Application startup")
         redis_client: Redis | None = None
         groq_client: AsyncGroq | None = None
+        checkpoint_pool: AsyncConnectionPool | None = None
         try:
+            if config.environment == "testing":
+                checkpointer = InMemorySaver()
+            else:
+                checkpoint_url = make_url(config.database_url).set(drivername="postgresql")
+                checkpoint_pool = AsyncConnectionPool(
+                    conninfo=checkpoint_url.render_as_string(hide_password=False),
+                    min_size=1,
+                    max_size=config.db_pool_size,
+                    kwargs={"autocommit": True, "prepare_threshold": 0},
+                    open=False,
+                )
+                await checkpoint_pool.open(wait=True)
+                checkpointer = AsyncPostgresSaver(
+                    checkpoint_pool,
+                    serde=JsonPlusSerializer(allowed_msgpack_modules=None),
+                )
+                await checkpointer.setup()
             provider_cache = MemoryCache()
             provider_limiter = LocalRequestLimiter()
             if config.provider_use_redis_cache:
@@ -79,6 +111,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     config,
                     app_database.session_factory,
                 )
+                app.state.agent_graph = build_agent_graph(
+                    config,
+                    app.state.agent_tool_registry,
+                    checkpointer,
+                    api_key=groq_key,
+                    session_factory=app_database.session_factory,
+                )
+                itinerary_workflow = ItineraryWorkflow(
+                    model=app.state.agent_graph.model,
+                    providers=app.state.providers,
+                    settings=config,
+                    session_factory=app_database.session_factory,
+                    checkpointer=checkpointer,
+                    enable_llm=bool(not config.use_mock_providers and groq_key),
+                )
+                app.state.itinerary_planner = ItineraryPlanningService(
+                    itinerary_workflow, app_database.session_factory
+                )
+                register_itinerary_tools(
+                    app.state.agent_tool_registry,
+                    app.state.itinerary_planner,
+                    app_database.session_factory,
+                )
+                app.state.checkpointer = checkpointer
                 app.state.auth_limiter = provider_limiter
                 yield
         finally:
@@ -86,6 +142,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await groq_client.close()
             if redis_client is not None:
                 await redis_client.aclose()
+            if checkpoint_pool is not None:
+                await checkpoint_pool.close()
             await app_database.dispose()
             logger.info("Application shutdown")
 

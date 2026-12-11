@@ -3,7 +3,7 @@
 import hashlib
 import hmac
 import json
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -24,7 +24,6 @@ from app.db.models import (
     PaymentWebhookEvent,
     User,
 )
-from app.providers.razorpay import RazorpayProvider
 from app.services.payments import (
     PaymentRefundService,
     PaymentService,

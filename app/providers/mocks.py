@@ -160,4 +160,3 @@ class MockPaymentProvider:
 
     async def create_refund(self, *, payment_id: str, amount: int, receipt: str) -> dict[str, Any]:
         raise ProviderUnavailable("mock", "Mock mode does not issue payment refunds")
-

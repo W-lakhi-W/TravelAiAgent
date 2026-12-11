@@ -37,6 +37,15 @@ class Settings(BaseSettings):
     agent_max_iterations: int = Field(default=5, ge=1, le=12)
     agent_enable_tool_calling: bool = True
     agent_tool_timeout_seconds: float = Field(default=15, gt=0, le=120)
+    conversation_memory_enabled: bool = True
+    long_term_memory_enabled: bool = True
+    conversation_summarization_enabled: bool = True
+    memory_extraction_enabled: bool = True
+    memory_recent_message_limit: int = Field(default=20, ge=2, le=40)
+    memory_max_retrieved_items: int = Field(default=15, ge=0, le=50)
+    memory_context_token_budget: int = Field(default=6000, ge=512, le=32000)
+    memory_response_token_reserve: int = Field(default=1500, ge=128, le=16000)
+    memory_summarization_threshold: int = Field(default=12000, ge=1000, le=100000)
     agent_system_prompt: str = Field(
         default=(
             "You are a careful travel assistant. Give clear, practical travel guidance and ask "
@@ -167,6 +176,10 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_production_security(self) -> "Settings":
+        if self.memory_response_token_reserve >= self.memory_context_token_budget:
+            raise ValueError(
+                "MEMORY_RESPONSE_TOKEN_RESERVE must be smaller than MEMORY_CONTEXT_TOKEN_BUDGET"
+            )
         if self.environment == "production":
             if self.liteapi_sandbox_booking_enabled:
                 raise ValueError("LITEAPI_SANDBOX_BOOKING_ENABLED must be false in production")

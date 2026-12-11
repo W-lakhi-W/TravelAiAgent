@@ -158,6 +158,22 @@ class ConversationRepository(Repository[Conversation]):
 class MessageRepository(Repository[Message]):
     model = Message
 
+    async def get_agent_response_by_idempotency_key(
+        self, session: AsyncSession, user_id: uuid.UUID, key: str
+    ) -> Message | None:
+        """Find a prior completed agent turn using a client retry key."""
+        return await session.scalar(
+            select(Message)
+            .join(Conversation, Message.conversation_id == Conversation.id)
+            .where(
+                Conversation.user_id == user_id,
+                Message.role == "assistant",
+                Message.provider_metadata["agent_idempotency_key"].as_string() == key,
+            )
+            .order_by(Message.created_at.desc())
+            .limit(1)
+        )
+
     async def get_for_user(
         self, session: AsyncSession, user_id: uuid.UUID, message_id: uuid.UUID
     ) -> Message | None:
@@ -284,14 +300,37 @@ class ItineraryRepository(Repository[Itinerary]):
         *,
         offset: int = 0,
         limit: int = 50,
+        version: int | None = None,
     ) -> tuple[list[Itinerary], int]:
+        if version is None:
+            version = await session.scalar(
+                select(func.max(Itinerary.version))
+                .join(Trip, Itinerary.trip_id == Trip.id)
+                .where(Trip.id == trip_id, Trip.user_id == user_id)
+            )
+        if version is None:
+            return [], 0
         statement = (
             select(Itinerary)
             .join(Trip, Itinerary.trip_id == Trip.id)
-            .where(Trip.id == trip_id, Trip.user_id == user_id)
+            .where(
+                Trip.id == trip_id,
+                Trip.user_id == user_id,
+                Itinerary.version == version,
+            )
             .order_by(Itinerary.day_number)
         )
         return await self._page(session, statement, offset=offset, limit=limit)
+
+    async def latest_version_for_trip(
+        self, session: AsyncSession, user_id: uuid.UUID, trip_id: uuid.UUID
+    ) -> int:
+        version = await session.scalar(
+            select(func.max(Itinerary.version))
+            .join(Trip, Itinerary.trip_id == Trip.id)
+            .where(Trip.id == trip_id, Trip.user_id == user_id)
+        )
+        return version or 0
 
     async def create_for_trip(
         self,

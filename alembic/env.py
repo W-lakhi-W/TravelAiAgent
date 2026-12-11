@@ -18,6 +18,12 @@ if config.config_file_name is not None:
 database_url = config.attributes.get("database_url") or get_settings().database_url
 config.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))
 target_metadata = Base.metadata
+LANGGRAPH_CHECKPOINT_TABLES = {
+    "checkpoint_blobs",
+    "checkpoint_migrations",
+    "checkpoint_writes",
+    "checkpoints",
+}
 
 
 def compare_type(context, inspected_column, metadata_column, inspected_type, metadata_type):
@@ -31,12 +37,18 @@ def compare_type(context, inspected_column, metadata_column, inspected_type, met
     return None
 
 
+def include_object(obj, name, type_, reflected, compare_to):
+    """Keep LangGraph's runtime-managed checkpoint schema out of Alembic diffs."""
+    return not (reflected and type_ == "table" and name in LANGGRAPH_CHECKPOINT_TABLES)
+
+
 def run_migrations_offline() -> None:
     """Run migrations without creating a database connection."""
     context.configure(
         url=config.get_main_option("sqlalchemy.url"),
         target_metadata=target_metadata,
         compare_type=compare_type,
+        include_object=include_object,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
     )
@@ -46,7 +58,10 @@ def run_migrations_offline() -> None:
 
 def do_run_migrations(connection) -> None:
     context.configure(
-        connection=connection, target_metadata=target_metadata, compare_type=compare_type
+        connection=connection,
+        target_metadata=target_metadata,
+        compare_type=compare_type,
+        include_object=include_object,
     )
     with context.begin_transaction():
         context.run_migrations()

@@ -1,6 +1,7 @@
 """Validated AI chat API contracts."""
 
 import uuid
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -35,6 +36,8 @@ class AIResponse(BaseModel):
     usage: TokenUsageResponse | None = None
     tool_calls: list["AgentToolCallSummary"] = Field(default_factory=list)
     execution_metadata: "AgentExecutionMetadata | None" = None
+    execution_status: Literal["completed", "awaiting_approval", "failed"] | None = None
+    execution_id: str | None = None
 
 
 class AgentToolCallSummary(BaseModel):
