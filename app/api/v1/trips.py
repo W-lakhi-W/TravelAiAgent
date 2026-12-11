@@ -1,12 +1,15 @@
 """Authenticated trip, itinerary, and budget management endpoints."""
 
 from typing import Annotated, Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.dependencies import require_authenticated_user
-from app.db.models import User
+from app.db.database import get_db_session
+from app.db.models import BackgroundJob, OutboxEvent, User
 from app.schemas.itinerary_planning import (
     ItineraryDayRegenerateRequest,
     ItineraryPatchRequest,
@@ -16,6 +19,66 @@ from app.schemas.itinerary_planning import (
 from app.services.itinerary_planner import ItineraryPlanningService
 
 router = APIRouter(prefix="/trips", tags=["trips and itineraries"])
+
+
+@router.post("/{trip_id}/itinerary/generate", status_code=status.HTTP_202_ACCEPTED)
+async def queue_itinerary_generation(
+    trip_id: UUID,
+    user: Annotated[User, Depends(require_authenticated_user)],
+    request: Request,
+    response: Response,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+):
+    """Queue itinerary generation for an owned trip with saved planning requirements."""
+    if not request.app.state.settings.background_tasks_enabled:
+        raise HTTPException(status_code=503, detail="Background processing is unavailable")
+    trip = await _service(request).get_trip(user.id, trip_id)
+    if trip is None:
+        raise HTTPException(status_code=404, detail="Trip not found")
+    if not (trip.planning_data or {}).get("request"):
+        raise HTTPException(status_code=422, detail="Trip has no saved planning requirements")
+    key = (idempotency_key or str(uuid4())).strip()
+    if not key or len(key) > 160:
+        raise HTTPException(status_code=422, detail="Invalid idempotency key")
+    previous = await session.scalar(
+        select(BackgroundJob).where(
+            BackgroundJob.user_id == user.id,
+            BackgroundJob.idempotency_key == key,
+        )
+    )
+    if previous is not None:
+        if previous.resource_type != "trip" or previous.resource_id != trip_id:
+            raise HTTPException(status_code=409, detail="Idempotency key is already in use")
+        return {"job_id": previous.id, "status": previous.status}
+    job = BackgroundJob(
+        user_id=user.id,
+        task_type="itinerary.generate",
+        status="queued",
+        resource_type="trip",
+        resource_id=trip_id,
+        idempotency_key=key,
+        progress=0,
+    )
+    session.add(job)
+    await session.flush()
+    event = OutboxEvent(
+        event_key=f"itinerary.generate:{job.id}",
+        event_type="itinerary.generate",
+        payload={"job_id": str(job.id), "user_id": str(user.id), "trip_id": str(trip_id)},
+        status="pending",
+    )
+    session.add(event)
+    await session.commit()
+    try:
+        from app.background.celery_app import celery_app
+
+        celery_app.send_task("app.background.tasks.dispatch_outbox", queue="maintenance_tasks")
+    except Exception:
+        # Beat will recover the committed event when Redis returns.
+        pass
+    response.headers["Location"] = f"/api/v1/jobs/{job.id}"
+    return {"job_id": job.id, "status": "queued"}
 
 
 def _service(request: Request) -> ItineraryPlanningService:

@@ -1,6 +1,7 @@
 """Shared test fixtures."""
 
 import asyncio
+import sys
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,14 @@ from app.core.config import Settings
 from app.main import create_app
 
 
+@pytest.fixture(scope="session")
+def event_loop_policy():
+    """Use psycopg-compatible selector loops for async tests on Windows."""
+    if sys.platform == "win32":
+        return asyncio.WindowsSelectorEventLoopPolicy()
+    return asyncio.get_event_loop_policy()
+
+
 @pytest.fixture
 def client(migrated_test_database_url: str) -> TestClient:
     """Return a test client for an isolated testing configuration."""
@@ -27,6 +36,7 @@ def client(migrated_test_database_url: str) -> TestClient:
             debug=False,
             database_url=settings.test_database_url,
             auth_rate_limit_per_minute=1000,
+            background_tasks_enabled=False,
             _env_file=None,
         )
     )

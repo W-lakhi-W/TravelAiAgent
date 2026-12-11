@@ -10,10 +10,45 @@ services:
     environment:
       DATABASE_URL: postgresql+asyncpg://travel:travel@postgres:5432/travel
       REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/1
       ENVIRONMENT: development
       DEBUG: "true"
     volumes:
       - ./app:/app/app
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  worker:
+    build: .
+    command: celery -A app.background.celery_app:celery_app worker --loglevel=INFO --concurrency=2
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgresql+asyncpg://travel:travel@postgres:5432/travel
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/1
+      ENVIRONMENT: development
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  beat:
+    build: .
+    command: celery -A app.background.celery_app:celery_app beat --loglevel=INFO
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgresql+asyncpg://travel:travel@postgres:5432/travel
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/1
+      ENVIRONMENT: development
     depends_on:
       postgres:
         condition: service_healthy

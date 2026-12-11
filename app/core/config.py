@@ -30,6 +30,15 @@ class Settings(BaseSettings):
     refresh_token_expire_days: int = Field(default=7, ge=1, le=30)
     auth_rate_limit_per_minute: int = Field(default=10, ge=1, le=1000)
     redis_url: str = "redis://localhost:6379/0"
+    celery_broker_url: str = "redis://localhost:6379/1"
+    celery_result_backend: str | None = None
+    celery_task_default_queue: str = "default"
+    background_tasks_enabled: bool = True
+    celery_worker_concurrency: int = Field(default=2, ge=1, le=64)
+    background_task_soft_time_limit: int = Field(default=240, ge=30, le=3600)
+    background_task_hard_time_limit: int = Field(default=300, ge=60, le=7200)
+    redis_socket_timeout: float = Field(default=3.0, gt=0, le=60)
+    redis_max_connections: int = Field(default=50, ge=1, le=500)
     groq_api_key: SecretStr | None = None
     groq_model: str = Field(default="openai/gpt-oss-120b", min_length=1, max_length=120)
     groq_timeout_seconds: float = Field(default=30, gt=0, le=120)

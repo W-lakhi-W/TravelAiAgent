@@ -77,7 +77,8 @@ class JsonProvider:
         cache_key = None
         if normalized_method == "GET" and self.cache is not None and cache_ttl > 0:
             key_payload = json.dumps([url, params], sort_keys=True, default=str)
-            cache_key = f"provider:{self.name}:{hashlib.sha256(key_payload.encode()).hexdigest()}"
+            digest = hashlib.sha256(key_payload.encode()).hexdigest()
+            cache_key = f"travel:cache:v1:provider:{self.name}:{digest}"
             return await self.cache.get_or_set(
                 cache_key,
                 cache_ttl,

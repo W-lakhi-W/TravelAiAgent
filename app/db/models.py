@@ -1001,6 +1001,58 @@ class PaymentWebhookEvent(Base):
     )
 
 
+class BackgroundJob(TimestampMixin, Base):
+    """Durable, user-scoped status for work delegated to Celery."""
+
+    __tablename__ = "background_jobs"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('queued', 'running', 'completed', 'failed', 'retrying', 'cancelled')",
+            name="ck_background_jobs_status",
+        ),
+        UniqueConstraint("user_id", "idempotency_key", name="uq_background_jobs_idempotency"),
+        Index("ix_background_jobs_user_created", "user_id", "created_at"),
+        Index("ix_background_jobs_status_created", "status", "created_at"),
+        Index("ix_background_jobs_task_identifier", "task_identifier"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    task_type: Mapped[str] = mapped_column(String(80), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="queued")
+    task_identifier: Mapped[str | None] = mapped_column(String(80))
+    resource_type: Mapped[str] = mapped_column(String(80), nullable=False)
+    resource_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    progress: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    retry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    error_code: Mapped[str | None] = mapped_column(String(80))
+    safe_error_message: Mapped[str | None] = mapped_column(String(240))
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class OutboxEvent(TimestampMixin, Base):
+    """PostgreSQL outbox records published to Celery after commit."""
+
+    __tablename__ = "outbox_events"
+    __table_args__ = (
+        UniqueConstraint("event_key", name="uq_outbox_events_event_key"),
+        Index("ix_outbox_events_pending", "status", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    event_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(100), nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending")
+    dispatch_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    dispatched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_error_code: Mapped[str | None] = mapped_column(String(80))
+
+
 class BookingStatusHistory(Base):
     __tablename__ = "booking_status_history"
     __table_args__ = (

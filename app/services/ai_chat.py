@@ -193,12 +193,22 @@ class AIChatService:
             raise ConversationNotFound
         await session.commit()
         if self.memory_maintenance is not None:
-            await self.memory_maintenance.after_turn(
-                session,
-                user_id=user.id,
-                conversation_id=conversation_id,
-                user_message=request.message,
-            )
+            scheduled = False
+            if self.settings.background_tasks_enabled:
+                try:
+                    from app.background.tasks import maintain_conversation_memory
+
+                    maintain_conversation_memory.delay(str(user.id), str(conversation_id))
+                    scheduled = True
+                except Exception:
+                    pass
+            if not scheduled:
+                await self.memory_maintenance.after_turn(
+                    session,
+                    user_id=user.id,
+                    conversation_id=conversation_id,
+                    user_message=request.message,
+                )
 
         usage = completion.usage
         return AIResponse(
@@ -324,12 +334,22 @@ class AIChatService:
 
         memory_maintenance = getattr(graph, "memory_maintenance", None)
         if memory_maintenance is not None:
-            await memory_maintenance.after_turn(
-                session,
-                user_id=user.id,
-                conversation_id=conversation_id,
-                user_message=request.message,
-            )
+            scheduled = False
+            if self.settings.background_tasks_enabled:
+                try:
+                    from app.background.tasks import maintain_conversation_memory
+
+                    maintain_conversation_memory.delay(str(user.id), str(conversation_id))
+                    scheduled = True
+                except Exception:
+                    pass
+            if not scheduled:
+                await memory_maintenance.after_turn(
+                    session,
+                    user_id=user.id,
+                    conversation_id=conversation_id,
+                    user_message=request.message,
+                )
 
         return AIResponse(
             response=answer,

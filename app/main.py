@@ -2,7 +2,6 @@
 
 import asyncio
 import logging
-import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -14,7 +13,6 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from psycopg_pool import AsyncConnectionPool
-from redis.asyncio import Redis
 from sqlalchemy.engine import make_url
 
 from app.agent.graph import build_agent_graph
@@ -29,14 +27,11 @@ from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging
 from app.db.database import Database, default_database
 from app.providers.cache import LocalRequestLimiter, MemoryCache, RedisCache, RedisRequestLimiter
+from app.providers.redis_manager import RedisConnectionManager
 from app.providers.registry import build_provider_registry
 from app.services.itinerary_planner import ItineraryPlanningService, ItineraryWorkflow
 
 logger = logging.getLogger(__name__)
-
-# psycopg's async protocol requires a selector loop on Windows (including Python 3.14).
-if sys.platform == "win32" and hasattr(asyncio, "WindowsSelectorEventLoopPolicy"):
-    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -48,7 +43,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         logger.info("Application startup")
-        redis_client: Redis | None = None
+        redis_manager: RedisConnectionManager | None = None
         groq_client: AsyncGroq | None = None
         checkpoint_pool: AsyncConnectionPool | None = None
         try:
@@ -71,10 +66,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await checkpointer.setup()
             provider_cache = MemoryCache()
             provider_limiter = LocalRequestLimiter()
-            if config.provider_use_redis_cache:
-                redis_client = Redis.from_url(config.redis_url, decode_responses=True)
-                provider_cache = RedisCache(redis_client)
-                provider_limiter = RedisRequestLimiter(redis_client)
+            if config.environment != "testing":
+                redis_manager = RedisConnectionManager(config)
+                if await redis_manager.ping():
+                    if config.provider_use_redis_cache:
+                        provider_cache = RedisCache(redis_manager.client)
+                        provider_limiter = RedisRequestLimiter(redis_manager.client)
+                else:
+                    logger.info("Redis unavailable; using local provider cache and rate limiter")
             groq_key = (
                 config.groq_api_key.get_secret_value().strip()
                 if config.groq_api_key is not None
@@ -136,12 +135,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
                 app.state.checkpointer = checkpointer
                 app.state.auth_limiter = provider_limiter
+                app.state.redis_manager = redis_manager
                 yield
         finally:
             if groq_client is not None:
                 await groq_client.close()
-            if redis_client is not None:
-                await redis_client.aclose()
+            if redis_manager is not None:
+                await redis_manager.close()
             if checkpoint_pool is not None:
                 await checkpoint_pool.close()
             await app_database.dispose()
@@ -177,6 +177,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def health() -> dict[str, str]:
         """Report process health without revealing infrastructure details."""
         return {"status": "ok"}
+
+    @app.get("/health/redis", tags=["system"])
+    async def redis_health() -> dict[str, str]:
+        manager = getattr(app.state, "redis_manager", None)
+        if manager is None:
+            return {"status": "disabled" if config.environment == "testing" else "unavailable"}
+        healthy = await manager.ping()
+        return {"status": "ok" if healthy else "unavailable"}
+
+    @app.get("/health/celery", tags=["system"])
+    async def celery_health() -> dict[str, str]:
+        if not config.background_tasks_enabled:
+            return {"status": "disabled"}
+        try:
+            from app.background.celery_app import celery_app
+
+            inspector = celery_app.control.inspect(timeout=1.0)
+            workers = await asyncio.to_thread(inspector.ping)
+            return {"status": "ok" if workers else "unavailable"}
+        except Exception as exc:
+            logger.info("Celery health check failed", extra={"failure": type(exc).__name__})
+            return {"status": "unavailable"}
 
     app.include_router(v1_router, prefix=f"/api/{config.api_version}")
     app.include_router(auth_router, prefix=f"/api/{config.api_version}")
