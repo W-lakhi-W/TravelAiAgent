@@ -16,12 +16,11 @@ from app.core.config import Settings
 from app.main import create_app
 
 
-@pytest.fixture(scope="session")
-def event_loop_policy():
+def pytest_asyncio_loop_factories(config, item):
     """Use psycopg-compatible selector loops for async tests on Windows."""
     if sys.platform == "win32":
-        return asyncio.WindowsSelectorEventLoopPolicy()
-    return asyncio.get_event_loop_policy()
+        return {"windows_selector": asyncio.SelectorEventLoop}
+    return None
 
 
 @pytest.fixture

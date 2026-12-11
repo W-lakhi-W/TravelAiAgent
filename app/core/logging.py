@@ -2,8 +2,11 @@
 
 import json
 import logging
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any
+
+request_id_context: ContextVar[str] = ContextVar("request_id", default="-")
 
 
 class JsonFormatter(logging.Formatter):
@@ -15,9 +18,34 @@ class JsonFormatter(logging.Formatter):
             "level": record.levelname,
             "logger": record.name,
             "message": record.getMessage(),
+            "request_id": request_id_context.get(),
         }
+        for key in (
+            "method",
+            "path",
+            "status_code",
+            "duration_ms",
+            "provider",
+            "task_id",
+            "job_id",
+            "resource_id",
+            "conversation_id",
+            "execution_id",
+            "node",
+            "status",
+            "tool_count",
+            "tool",
+            "failure",
+            "operation",
+            "endpoint",
+        ):
+            value = getattr(record, key, None)
+            if value is not None:
+                payload[key] = value
         if record.exc_info:
-            payload["exception"] = self.formatException(record.exc_info)
+            payload["exception_type"] = (
+                record.exc_info[0].__name__ if record.exc_info[0] else "Exception"
+            )
         return json.dumps(payload, ensure_ascii=False)
 
 

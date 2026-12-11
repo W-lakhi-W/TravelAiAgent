@@ -6,6 +6,7 @@ import hashlib
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import jwt
 
@@ -48,17 +49,17 @@ def _encode(payload: dict, settings: Settings) -> str:
 def create_access_token(user_id: uuid.UUID, settings: Settings) -> tuple[str, datetime]:
     now = datetime.now(UTC)
     expires_at = now + timedelta(minutes=settings.access_token_expire_minutes)
-    token = _encode(
-        {
-            "sub": str(user_id),
-            "token_type": "access",
-            "jti": str(uuid.uuid4()),
-            "iat": now,
-            "exp": expires_at,
-            "iss": ISSUER,
-        },
-        settings,
-    )
+    payload = {
+        "sub": str(user_id),
+        "token_type": "access",
+        "jti": str(uuid.uuid4()),
+        "iat": now,
+        "exp": expires_at,
+        "iss": ISSUER,
+    }
+    if settings.jwt_audience:
+        payload["aud"] = settings.jwt_audience
+    token = _encode(payload, settings)
     return token, expires_at
 
 
@@ -70,18 +71,18 @@ def create_refresh_token(
     now = datetime.now(UTC)
     expires_at = now + timedelta(days=settings.refresh_token_expire_days)
     jti = str(uuid.uuid4())
-    token = _encode(
-        {
-            "sub": str(user_id),
-            "token_type": "refresh",
-            "jti": jti,
-            "family_id": str(family_id),
-            "iat": now,
-            "exp": expires_at,
-            "iss": ISSUER,
-        },
-        settings,
-    )
+    payload = {
+        "sub": str(user_id),
+        "token_type": "refresh",
+        "jti": jti,
+        "family_id": str(family_id),
+        "iat": now,
+        "exp": expires_at,
+        "iss": ISSUER,
+    }
+    if settings.jwt_audience:
+        payload["aud"] = settings.jwt_audience
+    token = _encode(payload, settings)
     return token, jti, expires_at
 
 
@@ -97,15 +98,19 @@ def create_token_pair(
 def decode_token(token: str, settings: Settings, expected_type: str) -> TokenClaims:
     """Validate signature, fixed algorithm, issuer, required claims, and token purpose."""
     try:
+        decode_options: dict[str, Any] = {
+            "require": ["sub", "token_type", "jti", "iat", "exp", "iss"],
+            "verify_iat": True,
+        }
+        if settings.jwt_audience is None:
+            decode_options["verify_aud"] = False
         payload = jwt.decode(
             token,
             settings.jwt_secret_key.get_secret_value(),
             algorithms=[settings.jwt_algorithm],
             issuer=ISSUER,
-            options={
-                "require": ["sub", "token_type", "jti", "iat", "exp", "iss"],
-                "verify_iat": True,
-            },
+            audience=settings.jwt_audience,
+            options=decode_options,
         )
         if payload["token_type"] != expected_type:
             raise InvalidToken("Wrong token type")

@@ -87,6 +87,7 @@ def build_provider_registry(
         "retries": settings.provider_max_retries,
         "cache": cache,
         "limiter": limiter,
+        "max_response_bytes": settings.max_provider_response_bytes,
     }
     global_live = not settings.use_mock_providers
 
@@ -200,6 +201,7 @@ def build_provider_registry(
             retries=0,
             cache=None,
             limiter=limiter,
+            max_response_bytes=settings.max_provider_response_bytes,
         )
         if settings.flight_provider == "duffel"
         else None
@@ -250,6 +252,7 @@ def build_provider_registry(
             retries=0,
             cache=None,
             limiter=limiter,
+            max_response_bytes=settings.max_provider_response_bytes,
         )
         if settings.payment_provider == "razorpay"
         else MockPaymentProvider()

@@ -3,6 +3,7 @@
 import secrets
 from functools import lru_cache
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -26,9 +27,16 @@ class Settings(BaseSettings):
     )
     jwt_secret_key: SecretStr = Field(default_factory=lambda: SecretStr(secrets.token_urlsafe(48)))
     jwt_algorithm: Literal["HS256", "HS384", "HS512"] = "HS256"
+    jwt_audience: str | None = None
     access_token_expire_minutes: int = Field(default=15, ge=1, le=60)
     refresh_token_expire_days: int = Field(default=7, ge=1, le=30)
     auth_rate_limit_per_minute: int = Field(default=10, ge=1, le=1000)
+    ai_rate_limit_per_minute: int = Field(default=15, ge=1, le=1000)
+    search_rate_limit_per_minute: int = Field(default=30, ge=1, le=2000)
+    verification_rate_limit_per_minute: int = Field(default=20, ge=1, le=1000)
+    booking_rate_limit_per_minute: int = Field(default=5, ge=1, le=500)
+    payment_rate_limit_per_minute: int = Field(default=10, ge=1, le=500)
+    memory_rate_limit_per_minute: int = Field(default=20, ge=1, le=1000)
     redis_url: str = "redis://localhost:6379/0"
     celery_broker_url: str = "redis://localhost:6379/1"
     celery_result_backend: str | None = None
@@ -122,6 +130,9 @@ class Settings(BaseSettings):
     groq_base_url: str = "https://api.groq.com/openai/v1"
     serpapi_base_url: str = "https://serpapi.com/search.json"
     cors_origins: list[str] = Field(default_factory=list)
+    allowed_hosts: list[str] = Field(default_factory=lambda: ["*"])
+    max_request_body_bytes: int = Field(default=1_000_000, ge=1024, le=20_000_000)
+    max_provider_response_bytes: int = Field(default=2_000_000, ge=1024, le=20_000_000)
     docs_enabled: bool | None = None
     db_pool_size: int = Field(default=5, ge=1, le=100)
     db_max_overflow: int = Field(default=10, ge=0, le=100)
@@ -190,6 +201,39 @@ class Settings(BaseSettings):
                 "MEMORY_RESPONSE_TOKEN_RESERVE must be smaller than MEMORY_CONTEXT_TOKEN_BUDGET"
             )
         if self.environment == "production":
+            if not self.allowed_hosts or "*" in self.allowed_hosts:
+                raise ValueError("ALLOWED_HOSTS must list explicit production hostnames")
+            if "*" in self.cors_origins:
+                raise ValueError("CORS_ORIGINS must not contain a wildcard in production")
+            if any(urlsplit(origin).scheme != "https" for origin in self.cors_origins):
+                raise ValueError("CORS_ORIGINS must use HTTPS in production")
+            for name, value in (
+                ("REDIS_URL", self.redis_url),
+                ("CELERY_BROKER_URL", self.celery_broker_url),
+            ):
+                parsed = urlsplit(value)
+                if parsed.scheme != "rediss" or not parsed.password:
+                    raise ValueError(
+                        f"{name} must use TLS and configured authentication in production"
+                    )
+            for name, value in (
+                ("DUFFEL_BASE_URL", self.duffel_base_url),
+                ("LITEAPI_BASE_URL", self.liteapi_base_url),
+                ("RAZORPAY_BASE_URL", self.razorpay_base_url),
+                ("NOMINATIM_BASE_URL", self.nominatim_base_url),
+                ("OVERPASS_BASE_URL", self.overpass_base_url),
+                ("OPEN_METEO_BASE_URL", self.open_meteo_base_url),
+                ("OPEN_METEO_GEOCODING_BASE_URL", self.open_meteo_geocoding_base_url),
+                ("OPENTRIPMAP_BASE_URL", self.opentripmap_base_url),
+                ("OSRM_BASE_URL", self.osrm_base_url),
+                ("OPENSKY_BASE_URL", self.opensky_base_url),
+                ("RESTCOUNTRIES_BASE_URL", self.restcountries_base_url),
+                ("NAGER_DATE_BASE_URL", self.nager_date_base_url),
+                ("GROQ_BASE_URL", self.groq_base_url),
+                ("SERPAPI_BASE_URL", self.serpapi_base_url),
+            ):
+                if urlsplit(value).scheme != "https":
+                    raise ValueError(f"{name} must use HTTPS in production")
             if self.liteapi_sandbox_booking_enabled:
                 raise ValueError("LITEAPI_SANDBOX_BOOKING_ENABLED must be false in production")
             secret = self.secret_key.get_secret_value()

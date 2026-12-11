@@ -39,12 +39,14 @@ class JsonProvider:
         retries: int = 2,
         cache: AsyncCache | None = None,
         limiter: RequestLimiter | None = None,
+        max_response_bytes: int = 2_000_000,
     ) -> None:
         self.name = name
         self.client = client
         self.retries = retries
         self.cache = cache
         self.limiter = limiter
+        self.max_response_bytes = max_response_bytes
 
     def validate(self, payload: Any, schema: Any) -> Any:
         """Validate an upstream JSON payload against a Pydantic type."""
@@ -130,7 +132,7 @@ class JsonProvider:
             if limiter_key and self.limiter is not None:
                 await self.limiter.wait(limiter_key, minimum_interval, quota_windows)
             try:
-                response = await self.client.request(
+                async with self.client.stream(
                     method,
                     url,
                     params=params,
@@ -138,26 +140,52 @@ class JsonProvider:
                     data=form,
                     headers=headers,
                     timeout=timeout,
-                )
-                if response.status_code == 429:
-                    if attempt < self.retries and may_retry:
-                        await asyncio.sleep(self._retry_delay(response, attempt))
+                ) as response:
+                    if response.status_code == 429:
+                        if attempt < self.retries and may_retry:
+                            await asyncio.sleep(self._retry_delay(response, attempt))
+                            continue
+                        raise ProviderRateLimited(
+                            self.name, "Provider rate limit reached", retryable=True
+                        )
+                    if response.status_code >= 500 and attempt < self.retries and may_retry:
+                        await asyncio.sleep(self._backoff(attempt))
                         continue
-                    raise ProviderRateLimited(
-                        self.name, "Provider rate limit reached", retryable=True
-                    )
-                if response.status_code >= 500 and attempt < self.retries and may_retry:
-                    await asyncio.sleep(self._backoff(attempt))
-                    continue
-                response.raise_for_status()
-                if response.status_code == 204:
-                    return None
-                try:
-                    return response.json()
-                except (ValueError, json.JSONDecodeError):
-                    raise ProviderResponseError(
-                        self.name, "Provider returned invalid JSON"
-                    ) from None
+                    response.raise_for_status()
+                    if response.status_code == 204:
+                        return None
+                    content_type = response.headers.get("content-type", "").split(";", 1)[0]
+                    if content_type and not (
+                        content_type.strip().lower() == "application/json"
+                        or content_type.strip().lower().endswith("+json")
+                    ):
+                        raise ProviderResponseError(
+                            self.name, "Provider returned an unexpected content type"
+                        )
+                    declared_size = response.headers.get("content-length")
+                    if declared_size:
+                        try:
+                            if int(declared_size) > self.max_response_bytes:
+                                raise ProviderResponseError(
+                                    self.name, "Provider response exceeded the allowed size"
+                                )
+                        except ValueError:
+                            raise ProviderResponseError(
+                                self.name, "Provider returned an invalid response size"
+                            ) from None
+                    payload = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        payload.extend(chunk)
+                        if len(payload) > self.max_response_bytes:
+                            raise ProviderResponseError(
+                                self.name, "Provider response exceeded the allowed size"
+                            )
+                    try:
+                        return json.loads(payload)
+                    except (ValueError, json.JSONDecodeError):
+                        raise ProviderResponseError(
+                            self.name, "Provider returned invalid JSON"
+                        ) from None
             except httpx.TimeoutException as exc:
                 logger.warning(
                     "Provider request timed out",

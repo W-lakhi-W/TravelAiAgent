@@ -14,6 +14,7 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from psycopg_pool import AsyncConnectionPool
 from sqlalchemy.engine import make_url
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.agent.graph import build_agent_graph
 from app.agent.itinerary_tools import register_itinerary_tools
@@ -25,6 +26,7 @@ from app.auth.router import router as auth_router
 from app.core.config import Settings, get_settings
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging
+from app.core.middleware import RequestSecurityMiddleware
 from app.db.database import Database, default_database
 from app.providers.cache import LocalRequestLimiter, MemoryCache, RedisCache, RedisRequestLimiter
 from app.providers.redis_manager import RedisConnectionManager
@@ -66,9 +68,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await checkpointer.setup()
             provider_cache = MemoryCache()
             provider_limiter = LocalRequestLimiter()
+            api_rate_limiter = LocalRequestLimiter()
+            local_rate_limiter = LocalRequestLimiter()
             if config.environment != "testing":
                 redis_manager = RedisConnectionManager(config)
                 if await redis_manager.ping():
+                    api_rate_limiter = RedisRequestLimiter(redis_manager.client)
+                    provider_limiter = api_rate_limiter
                     if config.provider_use_redis_cache:
                         provider_cache = RedisCache(redis_manager.client)
                         provider_limiter = RedisRequestLimiter(redis_manager.client)
@@ -135,6 +141,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
                 app.state.checkpointer = checkpointer
                 app.state.auth_limiter = provider_limiter
+                app.state.api_rate_limiter = api_rate_limiter
+                app.state.local_rate_limiter = local_rate_limiter
                 app.state.redis_manager = redis_manager
                 yield
         finally:
@@ -162,6 +170,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "X-Request-ID"],
     )
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=config.allowed_hosts)
+    app.add_middleware(RequestSecurityMiddleware, settings=config)
     app.state.database = app_database
     app.state.settings = config
     # Empty by default: real application tools are added explicitly by trusted code.
