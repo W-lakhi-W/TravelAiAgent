@@ -1,5 +1,7 @@
 """Celery application using JSON-only payloads and separate broker/cache databases."""
 
+import ssl
+
 from celery import Celery
 from kombu import Queue
 
@@ -26,6 +28,16 @@ celery_app.conf.update(
     task_time_limit=settings.background_task_hard_time_limit,
     broker_connection_timeout=5,
     broker_connection_retry_on_startup=True,
+    broker_use_ssl=(
+        {
+            "ssl_cert_reqs": ssl.CERT_REQUIRED,
+            **(
+                {"ssl_ca_certs": settings.redis_ssl_ca_certs} if settings.redis_ssl_ca_certs else {}
+            ),
+        }
+        if settings.celery_broker_url.startswith("rediss://")
+        else None
+    ),
     broker_transport_options={"visibility_timeout": settings.background_task_hard_time_limit * 2},
     task_default_queue=settings.celery_task_default_queue,
     task_queues=tuple(

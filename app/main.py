@@ -8,11 +8,13 @@ from contextlib import asynccontextmanager
 import httpx
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from groq import AsyncGroq
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from psycopg_pool import AsyncConnectionPool
+from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
@@ -187,6 +189,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def health() -> dict[str, str]:
         """Report process health without revealing infrastructure details."""
         return {"status": "ok"}
+
+    @app.get("/health/live", tags=["system"])
+    async def health_live() -> dict[str, str]:
+        """Report whether this process can serve HTTP requests."""
+        return {"status": "ok"}
+
+    @app.get("/health/ready", tags=["system"], response_model=None)
+    async def health_ready() -> JSONResponse | dict[str, object]:
+        """Check PostgreSQL and enabled Redis dependencies without leaking details."""
+        dependencies: dict[str, str] = {"postgres": "ok", "redis": "not_required"}
+        try:
+            async with app_database.session_factory() as session:
+                await session.execute(text("SELECT 1"))
+        except Exception as exc:
+            dependencies["postgres"] = "unavailable"
+            logger.warning("Readiness database check failed", extra={"failure": type(exc).__name__})
+
+        if config.background_tasks_enabled:
+            manager = getattr(app.state, "redis_manager", None)
+            dependencies["redis"] = (
+                "ok" if manager is not None and await manager.ping() else "unavailable"
+            )
+
+        ready = all(value in {"ok", "not_required"} for value in dependencies.values())
+        body = {"status": "ok" if ready else "unavailable", "dependencies": dependencies}
+        return body if ready else JSONResponse(status_code=503, content=body)
 
     @app.get("/health/redis", tags=["system"])
     async def redis_health() -> dict[str, str]:

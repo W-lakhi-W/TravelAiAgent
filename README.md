@@ -439,3 +439,83 @@ The existing booking reconciliation endpoint continues to use the existing provi
 For local development, start Redis and PostgreSQL with `docker compose up -d redis postgres`, then apply migrations with `alembic upgrade head`. On Windows, run the API with `python -m app.run_windows`; this uses the selector loop required by psycopg's async checkpoint pool. In another terminal, start a Windows-compatible worker with `celery -A app.background.celery_app:celery_app worker --pool=solo --loglevel=INFO`; start Beat with `celery -A app.background.celery_app:celery_app beat --loglevel=INFO`. Celery's prefork pool is not supported on Windows. On Linux, `uvicorn app.main:app --host 0.0.0.0 --port 8000` and `docker compose up -d worker beat` run the production-style services, which use the configured bounded worker concurrency. `BACKGROUND_TASKS_ENABLED=false` disables queue-backed memory and itinerary work (memory maintenance then uses its existing inline path).
 
 Configuration includes `CELERY_BROKER_URL`, optional `CELERY_RESULT_BACKEND`, `CELERY_TASK_DEFAULT_QUEUE`, `CELERY_WORKER_CONCURRENCY`, `BACKGROUND_TASKS_ENABLED`, `BACKGROUND_TASK_SOFT_TIME_LIMIT`, `BACKGROUND_TASK_HARD_TIME_LIMIT`, `REDIS_SOCKET_TIMEOUT`, and `REDIS_MAX_CONNECTIONS`. Redis health is reported at `/health/redis` and worker availability at `/health/celery`, without exposing connection details. This phase does not add queue dashboards or Prometheus infrastructure.
+
+## Phase 17: container and deployment operations
+
+### Architecture and health endpoints
+
+The production image uses Python 3.12 slim, a builder stage, a non-root `app` user, read-only application files, Uvicorn, and configurable `WEB_CONCURRENCY`. API, worker, Beat, and migrations use the same image. PostgreSQL remains authoritative for business state and LangGraph checkpoints. Redis database 0 is expendable cache/rate-limit data; database 1 is the Celery broker. Production Compose enables Redis TLS and authentication, AOF persistence, a `noeviction` memory policy, private service networking, and named volumes. It publishes only the API, bound to host loopback for a host-level HTTPS proxy.
+
+`GET /health/live` checks only the process. `GET /health/ready` checks PostgreSQL and Redis when background processing is enabled, returning 503 with safe dependency status when required infrastructure is unavailable. `/health/celery` remains a separate worker availability check. Docker API and Celery worker health checks use these process checks; Beat's health check confirms its container process is alive.
+
+### Local development (PowerShell)
+
+```powershell
+Copy-Item .env.example .env
+docker compose up -d postgres redis
+python -m alembic upgrade head
+python -m app.run_windows
+```
+
+Build the production image locally and inspect its layers:
+
+```powershell
+docker build --tag travel-ai-agent:local .
+docker image inspect travel-ai-agent:local --format '{{.Size}}'
+docker history --no-trunc travel-ai-agent:local
+```
+
+The `.dockerignore` excludes environment files, Git history, virtual environments, tests, and local data. Build and CI use no `.env` file. CI smoke-tests the image with `ENVIRONMENT=testing`, which does not open database or provider connections.
+
+### Single Linux VPS with Docker Compose
+
+This stack terminates HTTPS in a host-installed reverse proxy such as Caddy or Nginx. Obtain a Redis server certificate/key and CA certificate from your certificate authority with a `redis` DNS subject alternative name; the repository does not generate production secrets or certificates. Store the private key and production environment file with restrictive permissions outside Git. The Compose secrets feature mounts the Redis TLS files read-only; for standalone Docker Compose these host files are not encrypted at rest, so protect the host filesystem and backups.
+
+Create a production env file from the template and replace every placeholder using a secret manager or securely generated values. Use URI-safe hex credentials for PostgreSQL and Redis passwords because the database/broker URLs are assembled from them. `ALLOWED_HOSTS` must be JSON and include the public hostname plus `127.0.0.1` and `localhost` for the container health probe; set `CORS_ORIGINS` to the exact HTTPS frontend origins. Configure only provider credentials needed for the selected providers. Do not put real values into Git.
+
+```bash
+cp .env.production.example .env.production
+chmod 600 .env.production
+# Edit .env.production and provide REDIS_TLS_CA_FILE, REDIS_TLS_CERT_FILE,
+# REDIS_TLS_KEY_FILE, all required secrets, hosts, origins, and provider choices.
+docker compose --env-file .env.production -f docker-compose.production.yml build
+docker compose --env-file .env.production -f docker-compose.production.yml --profile migrate run --rm migrate
+docker compose --env-file .env.production -f docker-compose.production.yml up -d postgres redis api celery_worker celery_beat
+docker compose --env-file .env.production -f docker-compose.production.yml ps
+curl --fail http://127.0.0.1:8000/health/live
+curl --fail http://127.0.0.1:8000/health/ready
+```
+
+For an update, pull or build the immutable image tag first, take/verify a database backup before schema changes, run the one-off migration service, then recreate API and worker processes. Never scale `celery_beat` above one instance: it has a persistent local schedule file, but the scheduler is not distributed or leader-elected. To roll back application code, restore the prior image tag only if its code is compatible with the already-applied schema. A downgrade is not automatically safe; forward-fix or restore a verified backup for incompatible changes.
+
+The API binds to `127.0.0.1` on the host, so it is not directly public. Configure the host proxy to terminate HTTPS and proxy to `127.0.0.1:8000`, apply HTTP-to-HTTPS redirect, request body limits, and timeouts there. The app trusts forwarded headers only from `FORWARDED_ALLOW_IPS`; keep the default restrictive and set it to the actual proxy source address/network after checking the Docker network gateway. Do not set it to `*` on a public interface. Supply the public hostname in `ALLOWED_HOSTS` and proxy forwarded host consistently.
+
+### Managed platforms and container registry
+
+Build `Dockerfile` and publish a versioned image (prefer a commit SHA or immutable digest) to the registry configured by your platform. Set the image through `APP_IMAGE`; deploy API and Celery worker as separate process types using the same image and their Compose commands. Run `alembic upgrade head` as a single pre-deploy release/migration job. Use managed PostgreSQL with backups/PITR and managed Redis with TLS, authentication, persistence appropriate for a broker, and private networking. Inject secrets through the platform's secret manager, not image build arguments. Configure the platform proxy as the only trusted forwarded-header source and provide its exact IP range. No deployment credentials or cloud-specific provider are assumed by this repository.
+
+### Migrations, connection budgets, and scaling
+
+Migrations are explicit and must finish successfully before replacing application instances. Alembic takes a PostgreSQL transaction-scoped advisory lock, so concurrent deploy migration jobs serialize. The app also initializes LangGraph's runtime checkpoint tables during startup; this is idempotent setup, not a replacement for Alembic. PostgreSQL connection limits in Compose are 100. With the supplied 2 API workers, pool size 3, overflow 2, and checkpoint pool size 3, allow up to 16 API connections. Two concurrent Celery tasks can each create an app/database/checkpoint pool (up to about 16 more); Beat/migration and operational reserve bring the planned single-host budget to about 40. Recalculate as `(API processes × (pool size + overflow + checkpoint pool)) + (concurrent DB-using tasks × per-task pools) + Beat + migrations + reserve`; tune `WEB_CONCURRENCY`, `CELERY_WORKER_CONCURRENCY`, `DB_POOL_SIZE`, and `DB_MAX_OVERFLOW` together. Do not scale beyond Postgres capacity without pooling or adjusting limits.
+
+Scale API instances horizontally behind the proxy after sizing aggregate database pools. Scale workers separately with `CELERY_QUEUES` to dedicate capacity to `ai_tasks`, `booking_tasks`, `payment_tasks`, or `maintenance_tasks`; preserve task idempotency and monitor queue depth and oldest-message age. Keep Beat at exactly one active instance. Monitor PostgreSQL connections, slow queries/indexes, disk and backup age; Redis memory, evictions (expected zero with `noeviction`), AOF health, and queue depth; and API/worker health plus structured stdout logs. The image uses Docker's `local` log driver with rotation. Add an external log/metrics/error-monitoring service at deployment time if needed; none is required locally.
+
+### Backup and recovery
+
+Schedule and retain PostgreSQL backups off-host. The Compose volume is persistence, not a backup. For a custom-format dump on a VPS:
+
+```bash
+container=$(docker compose --env-file .env.production -f docker-compose.production.yml ps -q postgres)
+docker exec "$container" sh -ec 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc -f /tmp/travel.dump'
+docker cp "$container":/tmp/travel.dump ./travel-$(date -u +%Y%m%dT%H%M%SZ).dump
+```
+
+Restore only into a deliberately selected database after stopping API, worker, and Beat and confirming the target. Copy the dump into the database container, then run `pg_restore --clean --if-exists --no-owner -U "$POSTGRES_USER" -d "$POSTGRES_DB" /tmp/travel.dump`; test restore procedures on a separate database regularly. For point-in-time recovery, use a PostgreSQL provider or separately operated WAL archiving; this Compose file does not configure PITR. Back up the deployment configuration and secret recovery instructions separately in an approved secret manager. Do not store private keys or production `.env` backups in the repo.
+
+Redis AOF and its named volume protect broker data across ordinary container restarts, with the normal `appendfsync everysec` crash-loss window. Cache keys in DB 0 can be rebuilt. Redis loss can drop queued or in-flight Celery messages; task acknowledgements, retries, and the PostgreSQL outbox recover supported workflows, but not every transient task enqueue is guaranteed recoverable. Booking, payment, and job state remain in PostgreSQL; Redis is never authoritative for these records. The repository does not claim backups or restore have been exercised until you run and verify them on your deployment.
+
+### CI/CD and operational boundaries
+
+GitHub Actions runs Ruff, the full test suite against disposable PostgreSQL, Alembic drift checks, `pip-audit`, a Docker build, and an HTTP container smoke test. It has read-only repository permissions and does not publish or deploy; registry credentials, staging/production environments, and production approvals must be configured by the repository owner. Pull requests never receive deployment secrets. To avoid schema/data hazards, CI does not run against production databases or payment endpoints.
+
+Local Docker Compose and managed-platform workflows are documented, but neither is a production deployment. Before launch, operators still need to provision real TLS certificates and secrets, configure a public HTTPS proxy/platform, choose and verify provider integrations, set resource budgets for their workload, establish off-host backup/restore tests and monitoring, and rehearse migration and recovery procedures. Resource limits are Compose deploy limits; confirm the target engine enforces them as expected.

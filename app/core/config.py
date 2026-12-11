@@ -47,6 +47,7 @@ class Settings(BaseSettings):
     background_task_hard_time_limit: int = Field(default=300, ge=60, le=7200)
     redis_socket_timeout: float = Field(default=3.0, gt=0, le=60)
     redis_max_connections: int = Field(default=50, ge=1, le=500)
+    redis_ssl_ca_certs: str | None = None
     groq_api_key: SecretStr | None = None
     groq_model: str = Field(default="openai/gpt-oss-120b", min_length=1, max_length=120)
     groq_timeout_seconds: float = Field(default=30, gt=0, le=120)

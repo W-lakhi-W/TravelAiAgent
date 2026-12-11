@@ -1,0 +1,241 @@
+name: travel-ai-agent
+
+x-app-environment: &app-environment
+  APP_NAME: ${APP_NAME:-Travel AI Agent}
+  ENVIRONMENT: production
+  DEBUG: "false"
+  DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:?Set POSTGRES_USER}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:?Set POSTGRES_DB}
+  DB_POOL_SIZE: ${DB_POOL_SIZE:-3}
+  DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-2}
+  DB_POOL_TIMEOUT: ${DB_POOL_TIMEOUT:-30}
+  REDIS_URL: rediss://:${REDIS_PASSWORD:?Set REDIS_PASSWORD}@redis:6379/0
+  CELERY_BROKER_URL: rediss://:${REDIS_PASSWORD}@redis:6379/1
+  REDIS_SSL_CA_CERTS: /run/secrets/redis_tls_ca
+  REDIS_MAX_CONNECTIONS: ${REDIS_MAX_CONNECTIONS:-50}
+  CELERY_WORKER_CONCURRENCY: ${CELERY_WORKER_CONCURRENCY:-2}
+  BACKGROUND_TASKS_ENABLED: "true"
+  SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY}
+  JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set JWT_SECRET_KEY}
+  ALLOWED_HOSTS: ${ALLOWED_HOSTS:?Set ALLOWED_HOSTS}
+  CORS_ORIGINS: ${CORS_ORIGINS:-[]}
+  USE_MOCK_PROVIDERS: "false"
+  PROVIDER_USE_CASE: ${PROVIDER_USE_CASE:?Set PROVIDER_USE_CASE}
+  PROVIDER_USE_REDIS_CACHE: ${PROVIDER_USE_REDIS_CACHE:-false}
+  PAYMENT_PROVIDER: ${PAYMENT_PROVIDER:-mock}
+  RAZORPAY_TEST_MODE: ${RAZORPAY_TEST_MODE:-true}
+  GROQ_API_KEY: ${GROQ_API_KEY:-}
+  DUFFEL_API_TOKEN: ${DUFFEL_API_TOKEN:-}
+  LITEAPI_API_KEY: ${LITEAPI_API_KEY:-}
+  SERPAPI_API_KEY: ${SERPAPI_API_KEY:-}
+  OPENTRIPMAP_API_KEY: ${OPENTRIPMAP_API_KEY:-}
+  RESTCOUNTRIES_API_KEY: ${RESTCOUNTRIES_API_KEY:-}
+  OPENSKY_CLIENT_ID: ${OPENSKY_CLIENT_ID:-}
+  OPENSKY_CLIENT_SECRET: ${OPENSKY_CLIENT_SECRET:-}
+  RAZORPAY_KEY_ID: ${RAZORPAY_KEY_ID:-}
+  RAZORPAY_KEY_SECRET: ${RAZORPAY_KEY_SECRET:-}
+  RAZORPAY_WEBHOOK_SECRET: ${RAZORPAY_WEBHOOK_SECRET:-}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+
+x-app-service: &app-service
+  image: ${APP_IMAGE:-travel-ai-agent:local}
+  build:
+    context: .
+    dockerfile: Dockerfile
+  environment: *app-environment
+  networks:
+    - backend
+  restart: unless-stopped
+  init: true
+  read_only: true
+  tmpfs:
+    - /tmp:size=64m,mode=1777
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  logging:
+    driver: local
+    options:
+      max-size: 10m
+      max-file: "5"
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    command: ["postgres", "-c", "max_connections=100", "-c", "shared_buffers=256MB"]
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - backend
+    restart: unless-stopped
+    stop_grace_period: 60s
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2G
+
+  redis:
+    image: redis:7-alpine
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD}
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
+    command:
+      - sh
+      - -ec
+      - exec redis-server --port 0 --tls-port 6379 --tls-cert-file /run/secrets/redis_tls_cert --tls-key-file /run/secrets/redis_tls_key --tls-ca-cert-file /run/secrets/redis_tls_ca --tls-auth-clients no --requirepass "$$REDIS_PASSWORD" --maxmemory 192mb --maxmemory-policy noeviction --maxclients 1000 --appendonly yes --appendfsync everysec --save ""
+    secrets:
+      - redis_tls_ca
+      - redis_tls_cert
+      - redis_tls_key
+    volumes:
+      - redis_data:/data
+    networks:
+      - backend
+    restart: unless-stopped
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli --tls --cacert /run/secrets/redis_tls_ca -h 127.0.0.1 -p 6379 ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 256M
+
+  migrate:
+    <<: *app-service
+    profiles: ["migrate"]
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    secrets:
+      - redis_tls_ca
+
+  api:
+    <<: *app-service
+    command:
+      - sh
+      - -ec
+      - exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers "$${WEB_CONCURRENCY:-2}" --timeout-graceful-shutdown "$${UVICORN_GRACEFUL_SHUTDOWN_TIMEOUT:-30}" --forwarded-allow-ips="$${FORWARDED_ALLOW_IPS:-127.0.0.1}"
+    environment:
+      <<: *app-environment
+      WEB_CONCURRENCY: ${WEB_CONCURRENCY:-2}
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1}
+    secrets:
+      - redis_tls_ca
+    ports:
+      - "127.0.0.1:${API_BIND_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    stop_grace_period: 45s
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 1G
+
+  celery_worker:
+    <<: *app-service
+    command:
+      - celery
+      - -A
+      - app.background.celery_app:celery_app
+      - worker
+      - --loglevel=INFO
+      - --concurrency=${CELERY_WORKER_CONCURRENCY:-2}
+      - --queues=${CELERY_QUEUES:-default,ai_tasks,booking_tasks,payment_tasks,maintenance_tasks}
+      - --hostname=worker@%h
+    secrets:
+      - redis_tls_ca
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    stop_grace_period: 90s
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.background.healthcheck"]
+      interval: 30s
+      timeout: 8s
+      retries: 3
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 1G
+
+  celery_beat:
+    <<: *app-service
+    command:
+      - celery
+      - -A
+      - app.background.celery_app:celery_app
+      - beat
+      - --loglevel=INFO
+      - --schedule=/var/run/celery/celerybeat-schedule
+    secrets:
+      - redis_tls_ca
+    volumes:
+      - beat_schedule:/var/run/celery
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.background.beat_healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    deploy:
+      replicas: 1
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+
+networks:
+  backend:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  redis_data:
+  beat_schedule:
+
+secrets:
+  redis_tls_ca:
+    file: ${REDIS_TLS_CA_FILE:?Set REDIS_TLS_CA_FILE to the Redis CA certificate}
+  redis_tls_cert:
+    file: ${REDIS_TLS_CERT_FILE:?Set REDIS_TLS_CERT_FILE to the Redis certificate}
+  redis_tls_key:
+    file: ${REDIS_TLS_KEY_FILE:?Set REDIS_TLS_KEY_FILE to the Redis private key}

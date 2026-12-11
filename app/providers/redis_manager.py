@@ -14,6 +14,11 @@ class RedisConnectionManager:
     """Own a single async Redis pool per API process."""
 
     def __init__(self, settings: Settings) -> None:
+        tls_options = (
+            {"ssl_ca_certs": settings.redis_ssl_ca_certs}
+            if settings.redis_url.startswith("rediss://") and settings.redis_ssl_ca_certs
+            else {}
+        )
         self.pool = ConnectionPool.from_url(
             settings.redis_url,
             decode_responses=True,
@@ -21,6 +26,7 @@ class RedisConnectionManager:
             socket_connect_timeout=settings.redis_socket_timeout,
             socket_timeout=settings.redis_socket_timeout,
             health_check_interval=30,
+            **tls_options,
         )
         self.client = Redis(connection_pool=self.pool)
 

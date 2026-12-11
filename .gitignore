@@ -1,8 +1,13 @@
 .env
+.env.*
+!.env.example
+!.env.production.example
+.phase17-*
 .venv/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.pytest-phase*/
 .ruff_cache/
 .coverage
 htmlcov/

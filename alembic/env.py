@@ -64,6 +64,8 @@ def do_run_migrations(connection) -> None:
         include_object=include_object,
     )
     with context.begin_transaction():
+        # Serialize deploy jobs across replicas/hosts using a transaction-scoped lock.
+        connection.execute(sa.text("SELECT pg_advisory_xact_lock(1718560289, 1)"))
         context.run_migrations()
 
 

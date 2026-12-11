@@ -19,6 +19,21 @@ def test_health_endpoint(client) -> None:
     assert response.json() == {"status": "ok"}
 
 
+def test_liveness_endpoint_does_not_depend_on_services(client) -> None:
+    response = client.get("/health/live")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+
+
+def test_readiness_checks_database_and_reports_disabled_redis(client) -> None:
+    response = client.get("/health/ready")
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "ok",
+        "dependencies": {"postgres": "ok", "redis": "not_required"},
+    }
+
+
 def test_versioned_router(client) -> None:
     response = client.get("/api/v1/")
     assert response.status_code == 200
